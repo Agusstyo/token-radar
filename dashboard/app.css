@@ -93,6 +93,7 @@ tr.top td { background: rgba(47, 214, 181, 0.045); }
 .pos { color: var(--accent); }
 .neg { color: var(--red); }
 .age { color: var(--muted); }
+td.age { white-space: nowrap; }
 .empty { color: var(--muted); padding: 18px 4px; }
 
 .badge {

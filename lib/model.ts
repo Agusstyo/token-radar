@@ -281,7 +281,7 @@ export function multipleConfidence(book: MultipleBook, category: string | null):
 /** Momentum from the 7-day TVL change in per cent: saturating, so one wild week moves a rank, never the board. */
 export function momentumFactor(change7d: number | null): number {
   if (change7d === null || !Number.isFinite(change7d)) return 1;
-  const f = 1 + 0.55 * Math.tanh(change7d / 25);
+  const f = 1 + 0.30 * Math.tanh(change7d / 25);
   return Math.min(1.5, Math.max(0.5, f));
 }
 
@@ -513,7 +513,7 @@ export interface RadarData {
   live: LiveRow[];
 }
 
-export const MODEL_VERSION = 'launch-multiple-1';
+export const MODEL_VERSION = 'launch-multiple-2';
 
 /** The whole radar: the ranked board, the dashboard's data, and the multiples book behind both. */
 export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData } {

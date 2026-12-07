@@ -1,8 +1,11 @@
-// Token Radar V3 model: one frozen DefiLlama snapshot in, one ranked board out.
+// Token Radar V4 model: one frozen DefiLlama snapshot in, one ranked board out.
 //
-// The radar prices protocols that record no token yet. It learns what a launch has been
-// worth from the snapshot's own launched peers (protocols with both TVL and a market cap),
-// then applies that evidence to pre-token protocols:
+// V4 is a verdict-driven iteration on V3: the pricing core (Model A shrunk peer
+// multiples) is unchanged, but the evidence is reframed so the exclusions and the
+// yardsticks lead, uncertainty uses 200 bootstrap refits with per-row confidence,
+// validation adds a time split and rank-range coverage, an implied-value cap at
+// 2.5x TVL ships only if held-out validation does not regress, and farm plans scale
+// capital, gas and hold time per protocol over 10 costed steps.
 //
 //   Model A (ranking): implied = TVL x multiple x momentum x maturity x breadth
 //     multiple  = exp(shrunk weighted mean of peer log cap/TVL medians:
@@ -12,9 +15,10 @@
 //     maturity  = 0.82 + 0.33 x min(age_days / 1460, 1)
 //     breadth   = 1 + 0.04 x min(chains - 1, 5)
 //   Model B (cross-check): Huber fit of ln(mcap) on ln(TVL) plus shrunk category offsets.
-//   Uncertainty: 60 seeded bootstrap refits of Model A's multiple book give rank ranges.
+//   Uncertainty: 200 seeded bootstrap refits give 2.5-97.5% rank ranges + confidence.
 //   Launch rates: category launch shares shrunk toward the market base rate (k = 6).
-//   Farm economics: EV = launch_rate x implied x 5% pool x sqrt(deposit / TVL).
+//   Farm economics: capital tier by ranked-TVL percentile, hold days by category x age,
+//     EV under both sqrt-share and strict pro-rata; verdicts read the sqrt-share net $/h.
 //
 // Every number the dashboard prints is computed here from the snapshot, including the
 // held-out validation (runValidation), so the page and the board cannot drift apart.
@@ -65,10 +69,14 @@ export interface BoardRow {
   breadth: number;
   implied_value_usd: number;
   confidence: string;
+  conf_level: string;
   basis: string;
   cat_peers: number;
   fam_peers: number;
   family: string | null;
+  med_g: number;
+  med_f: number | null;
+  med_c: number | null;
   rank_lo: number;
   rank_hi: number;
   imp_lo: number;
@@ -76,6 +84,8 @@ export interface BoardRow {
   launch_rate: number;
   launch_n: number;
   deposit: number;
+  capital: number;
+  hold_days: number;
   primary_chain: string;
   secondary_chain: string | null;
   farm_cost: number;
@@ -83,6 +93,7 @@ export interface BoardRow {
   ev: number;
   ev_strict: number;
   net_per_hour: number;
+  net_prorata: number;
   verdict: string;
   curve_pred: number;
   signals: string[];
@@ -101,10 +112,29 @@ export interface Validation {
   a: MetricSet;
   b: MetricSet;
   c: MetricSet;
+  time: { a: MetricSet; b: MetricSet; c: MetricSet; train: number; test: number; median_listed: string; dated: number };
+  coverage_pct: number;
+  cap: { shipped: boolean; ndcg_uncapped: number; ndcg_capped: number; logerr_uncapped: number; logerr_capped: number };
   auc: number;
   splits: number;
   odds_seeds: number;
   peers: number;
+}
+
+export interface Yardstick {
+  slug: string;
+  name: string;
+  category: string | null;
+  chains: string[];
+  tvl_usd: number;
+  mcap_usd: number;
+  ratio: number;
+}
+
+export interface SetAsideGroup {
+  count: number;
+  examples: string[];
+  by_category: { category: string; count: number }[];
 }
 
 export interface CoverageBucket {
@@ -130,7 +160,10 @@ export interface RadarData {
   gas: Record<string, number>;
   categories: string[];
   chains: string[];
-  peers_all: { slug: string; name: string; category: string | null; tvl_usd: number; mcap_usd: number }[];
+  cap_shipped: boolean;
+  bootstrap_refits: number;
+  yardsticks: Yardstick[];
+  set_aside: { excluded: SetAsideGroup; token_no_cap: SetAsideGroup; no_tvl: SetAsideGroup };
   rows: BoardRow[];
 }
 
@@ -349,6 +382,9 @@ export interface MultipleInfo {
   family: string | null;
   confidence: string;
   basis: string;
+  medG: number;
+  medF: number | null;
+  medC: number | null;
 }
 
 /**
@@ -387,7 +423,29 @@ export function multipleFor(book: MultipleBook, category: string | null): Multip
     confidence = 'market only';
     basis = 'no launched peer in this category or family; market median of all launched peers';
   }
-  return { multiple, catPeers, famPeers, family, confidence, basis };
+  return {
+    multiple,
+    catPeers,
+    famPeers,
+    family,
+    confidence,
+    basis,
+    medG: book.globalMedian,
+    medF: family !== null && famPeers >= 1 ? book.famMedian.get(family)! : null,
+    medC: category !== null && catPeers >= 1 ? book.catMedian.get(category)! : null,
+  };
+}
+
+/**
+ * Per-row confidence from evidence depth and bootstrap width: High needs a deep
+ * category (8+ peers) and a tight rank range (40 ranks or less); Medium needs
+ * 4+ peers or a range of 90 or less; everything else is Low.
+ */
+export function confLevel(catPeers: number, rankLo: number, rankHi: number): string {
+  const width = rankHi - rankLo;
+  if (catPeers >= 8 && width <= 40) return 'High';
+  if (catPeers >= 4 || width <= 90) return 'Medium';
+  return 'Low';
 }
 
 export interface Factors {
@@ -410,6 +468,15 @@ export function factorsFor(p: SnapshotProtocol, asOf: string): Factors {
 export function predictA(book: MultipleBook, p: SnapshotProtocol, asOf: string): number {
   const f = factorsFor(p, asOf);
   return p.tvl_usd * multipleFor(book, p.category).multiple * f.momentum * f.maturity * f.breadth;
+}
+
+/** The V4 cap candidate: implied value never exceeds 2.5x TVL. Ships only if validation holds. */
+export const CAP_MULTIPLE = 2.5;
+
+/** Model A as shipped: the raw prediction, capped at 2.5x TVL when the cap shipped. */
+export function predictShipped(book: MultipleBook, p: SnapshotProtocol, asOf: string, capShipped: boolean): number {
+  const raw = predictA(book, p, asOf);
+  return capShipped ? Math.min(raw, CAP_MULTIPLE * p.tvl_usd) : raw;
 }
 
 // ---------------------------------------------------------------- Model B: Huber size curve
@@ -514,12 +581,41 @@ export function launchRates(snapshot: Snapshot): Map<string, { rate: number; n: 
 
 // ---------------------------------------------------------------- farm plans and economics
 
-/** Deposit tier by TVL: bigger protocols get a bigger (still small) farm deposit. */
-export function depositFor(tvl: number): number {
-  if (tvl >= 500_000_000) return 250;
-  if (tvl >= 100_000_000) return 150;
-  if (tvl >= 25_000_000) return 100;
+/**
+ * Capital tier by ranked-TVL percentile: the top 10% of ranked protocols farm $500,
+ * the next 20% $250, the next 30% $150, the next 20% $100, the rest $50. Percentile
+ * is the row's position in the ranked board sorted by TVL descending (0 = largest).
+ */
+export function capitalFor(percentile: number): number {
+  if (percentile < 0.1) return 500;
+  if (percentile < 0.3) return 250;
+  if (percentile < 0.6) return 150;
+  if (percentile < 0.8) return 100;
   return 50;
+}
+
+/** Hold-time base days by category family: yield farms run longest, bridges shortest. */
+export function holdBaseDays(category: string | null): number {
+  const cat = category ?? '';
+  const lending = ['Lending', 'CDP', 'CDP Manager', 'Collateral Markets', 'Collateral Management', 'Uncollateralized Lending'];
+  const yieldCats = ['Yield', 'Yield Aggregator', 'Leveraged Farming', 'Liquidity Manager', 'Risk Curators', 'Onchain Capital Allocator', 'Indexes', 'Basis Trading', 'Farm'];
+  if (lending.includes(cat)) return 45;
+  if (yieldCats.includes(cat)) return 60;
+  if (cat === 'Cross Chain Bridge' || cat === 'Bridge') return 21;
+  return 30;
+}
+
+/** Age factor for hold time: young protocols need longer seasoning, veterans less. */
+export function ageFactor(age: number | null): number {
+  if (age === null) return 1;
+  if (age < 180) return 1.3;
+  if (age < 730) return 1;
+  return 0.8;
+}
+
+/** Hold days = category base x age factor, rounded. Stated in step 1 of every plan. */
+export function holdDaysFor(category: string | null, age: number | null): number {
+  return Math.round(holdBaseDays(category) * ageFactor(age));
 }
 
 /** Chain preference for farming: cheap, liquid chains first; Ethereum last. */
@@ -620,41 +716,58 @@ export interface FarmPlan {
   primary: string;
   secondary: string | null;
   deposit: number;
+  holdDays: number;
 }
 
 /**
- * A row's farm plan: six costed steps over a 90-day holding period. Cost C sums step gas
- * (the deposit principal is recoverable and excluded); hours H sums active time with
- * step 4 counted as 4 weekly sessions and step 5 as 3 monthly sessions.
+ * A row's farm plan: 10 costed steps scaled per protocol. Capital comes from the
+ * ranked-TVL percentile tier, hold days from category base x age factor, and every
+ * step prices its gas from the chain table (capital stated once in step 1, then
+ * referenced). Cost C sums step gas (capital principal is recoverable, excluded);
+ * hours H sums active time with weekly cadence and points checks counted per session.
  */
-export function farmPlan(p: SnapshotProtocol): FarmPlan {
-  const deposit = depositFor(p.tvl_usd);
+export function farmPlan(p: SnapshotProtocol, capital: number, age: number | null): FarmPlan {
   const { primary, secondary } = farmChains(p);
   const gasP = gasFor(primary);
+  const gasS = secondary !== null ? gasFor(secondary) : 0;
   const asset = GAS_ASSET[primary] ?? "the chain's gas asset";
-  const action = categoryAction(p, deposit, primary, gasP);
-  const half = Math.round(deposit / 2);
+  const action = categoryAction(p, capital, primary, gasP);
+  const half = Math.round(capital / 2);
+  const base = holdBaseDays(p.category);
+  const factor = ageFactor(age);
+  const hold = holdDaysFor(p.category, age);
+  const ageText = age === null ? 'age unrecorded' : age < 180 ? 'tracked under 180 days' : age < 730 ? 'tracked 180-729 days' : 'tracked 2+ years';
+  const weekly = Math.max(1, Math.ceil(hold / 7));
+  const checks = Math.max(1, Math.round(hold / 14));
+  const midDay = Math.max(7, Math.round(hold / 2));
   const steps: string[] = [];
-  steps.push(`Create a fresh wallet used only for ${p.name}; seed it with ${asset} for gas on ${primary} plus $${deposit} in USDC, and keep the recovery phrase offline on paper. Cost: ${money(gasP)} (1 transaction to fund). Time: 10 minutes.`);
-  steps.push(action.text);
-  let step3Cost: number;
-  let step3Minutes: number;
+  steps.push(`Size the position: commit $${capital} of farm capital on ${primary} (tier set by this protocol's ranked-TVL percentile) and hold ${hold} days = ${base}-day ${p.category ?? 'general'} base x ${factor} age factor (${ageText}). Use a fresh wallet; keep the recovery phrase offline. Cost: ${money(gasP)} (1 transaction to fund with ${asset} gas + USDC). Time: 10 minutes.`);
+  let fundCost: number;
   if (secondary !== null) {
-    const gasS = gasFor(secondary);
-    step3Cost = 2 * gasS;
-    step3Minutes = 15;
-    steps.push(`Move $${half} of the deposit into the same category action on ${secondary} so the farm registers on two chains; keep it in the same farm wallet. Cost: ${money(step3Cost)} (2 transactions on ${secondary}); principal recoverable. Time: about 15 minutes.`);
+    fundCost = gasP + gasS;
+    steps.push(`Bridge or fund: move $${half} of the capital to ${secondary} over a reputable route so the farm can register on both chains; keep the other $${capital - half} on ${primary}. Cost: ${money(fundCost)} (2 transactions: bridge out on ${primary}, settle on ${secondary}); principal recoverable. Time: about 10 minutes.`);
   } else {
-    step3Cost = gasP;
-    step3Minutes = 10;
-    steps.push(`After 2 weeks, move $${half} of the deposit into a second position on ${primary} so activity spans more than one snapshot window. Cost: ${money(step3Cost)} (1 transaction on ${primary}); principal recoverable. Time: about 10 minutes.`);
+    fundCost = gasP;
+    steps.push(`Fund the farm wallet: move the $${capital} capital into USDC on ${primary} and leave a small ${asset} buffer for the plan's gas; do not mix this wallet with personal funds. Cost: ${money(fundCost)} (1 transaction on ${primary}); principal recoverable. Time: about 10 minutes.`);
   }
-  steps.push(`Weekly: rebalance or claim points, check ${p.name}'s rewards page, and screenshot balances for your log; never pay to claim. Cost: ${money(gasP)} per session (1 transaction on ${primary}); 4 sessions in the plan. Time: 10 minutes a week.`);
-  steps.push(`Monthly: review ${p.name}'s TVL trend and your share; top up or trim to keep the position sized, and keep records for taxes. Cost: ${money(gasP)} per session (1 transaction on ${primary}); 3 sessions in the plan. Time: 15 minutes a month.`);
-  steps.push(`At launch: claim any allocation promptly from ${p.name}'s official link, compare its value with your farm cost, then sell or hold by your own rule; skip post-launch tasks costing more than they return. Cost: ${money(gasP)} claim gas (1 transaction). Time: 20 minutes.`);
-  const cost = gasP + action.txs * gasP + step3Cost + 4 * gasP + 3 * gasP + gasP;
-  const hours = (10 + 15 + step3Minutes + 4 * 10 + 3 * 15 + 20) / 60;
-  return { steps, cost, hours, primary, secondary, deposit };
+  steps.push(action.text);
+  steps.push(`Weekly activity cadence across the ${hold}-day hold: rebalance or claim points, check ${p.name}'s rewards page, and screenshot balances for your log (${weekly} sessions); never pay to claim points. Cost: ${money(gasP)} per session (1 transaction on ${primary}), ${money(weekly * gasP)} in total. Time: 10 minutes a week (${weekly * 10} minutes total).`);
+  let surfaceCost: number;
+  if (secondary !== null) {
+    surfaceCost = 2 * gasS;
+    steps.push(`Second product surface: repeat the category action with $${half} on ${secondary} so activity spans two chains and two snapshot windows; keep both positions in the farm wallet. Cost: ${money(surfaceCost)} (2 transactions on ${secondary}); principal recoverable. Time: about 15 minutes.`);
+  } else {
+    surfaceCost = 2 * gasP;
+    steps.push(`Second product surface: after 2 weeks, open a second position with $${half} on ${primary} (a different pool, vault or market of ${p.name}) so activity spans more than one snapshot window. Cost: ${money(surfaceCost)} (2 transactions on ${primary}); principal recoverable. Time: about 15 minutes.`);
+  }
+  steps.push(`Governance and community: vote on one live ${p.name} proposal or post a substantive comment in its forum or Discord, tied to the farm wallet where the program asks for it. Cost: $0.00 (gasless signature or forum post). Time: 10 minutes.`);
+  steps.push(`Points check and top-up rule: every 2 weeks (${checks} checks) record your points or leaderboard share; top up by $25 only if TVL grew since entry and your share fell by half, otherwise hold size. Cost: ${money(checks * gasP)} budgeted (${checks} transactions on ${primary}). Time: 10 minutes per check.`);
+  steps.push(`Risk review at day ${midDay}: check ${p.name}'s TVL trend, exploit or pause news, and any contract changes; exit early if TVL fell 40% from entry or a critical exploit is unpatched. Cost: $0.00 (read-only checks). Time: 15 minutes.`);
+  steps.push(`Exit criteria: unwind when the ${hold}-day hold ends, when TVL drops 40% from entry, or when a snapshot is announced that your activity already qualifies for; keep tax records. Cost: ${money(gasP)} (1 transaction to withdraw on ${primary}). Time: 10 minutes.`);
+  steps.push(`Claim window plan: watch ${p.name}'s official channels for the claim window, claim promptly from the official link only, compare the allocation's value with your farm cost, then sell or hold by your own rule. Cost: ${money(gasP)} claim gas (1 transaction). Time: 20 minutes.`);
+  const cost = gasP + fundCost + action.txs * gasP + weekly * gasP + surfaceCost + checks * gasP + gasP + gasP;
+  const hours = (10 + 10 + 15 + weekly * 10 + 15 + 10 + checks * 10 + 15 + 10 + 20) / 60;
+  return { steps, cost, hours, primary, secondary, deposit: capital, holdDays: hold };
 }
 
 // ---------------------------------------------------------------- held-out validation
@@ -738,31 +851,91 @@ function meanMetrics(all: MetricSet[]): MetricSet {
 }
 
 /**
- * Held-out validation of the shipped models on the launched peers. Value check: 20 seeded
- * 50/50 splits; Model A and Model B are refit on the train half only, Model C is TVL alone.
- * Odds check: 10 seeded splits of launched vs records-no-token protocols; the score is
- * logit(shrunk category launch rate from the train half) + 0.35 log1p(age years)
+ * Held-out validation of the shipped models on the launched peers.
+ * Value check: 20 seeded 50/50 splits; Model A and Model B are refit on the train
+ * half only, Model C is TVL alone. Model A is scored both raw and capped at 2.5x
+ * TVL; the cap ships only if NDCG@10 drops by at most 0.005 and mean |log error|
+ * does not worsen, and the shipped A metrics are the winning variant's.
+ * Rank-range coverage: on the same splits, 200 bootstrap refits of the train book
+ * rank the held-out peers; coverage is the fraction whose realized cap-rank among
+ * the held-out peers falls inside the 2.5-97.5% bootstrap rank range.
+ * Time split: peers with a listed_at date split at the median date (train on or
+ * before it, test after); A/B/C scored once on the later cohort.
+ * Odds check: 10 seeded splits of launched vs records-no-token protocols; the score
+ * is logit(shrunk category launch rate from the train half) + 0.35 log1p(age years)
  * + 0.25 (log10 TVL - 6), scored by AUC on the held-out half.
  */
 export function runValidation(snapshot: Snapshot): Validation {
   const peers = snapshot.protocols.filter(isLaunched).sort(bySlugAsc);
-  const aAll: MetricSet[] = [];
+  const aRawAll: MetricSet[] = [];
+  const aCapAll: MetricSet[] = [];
   const bAll: MetricSet[] = [];
   const cAll: MetricSet[] = [];
+  const splitsData: { train: SnapshotProtocol[]; test: SnapshotProtocol[] }[] = [];
   for (let seed = 0; seed < 20; seed++) {
     const rand = mulberry32(20261114 + seed);
     const mixed = shuffled(peers, rand);
     const half = Math.floor(mixed.length / 2);
     const train = mixed.slice(0, half);
     const test = mixed.slice(half);
+    splitsData.push({ train, test });
     const book = buildBook(train);
     const curve = fitSizeCurve(train);
     const actual = test.map((p) => p.mcap_usd!);
     const slugs = test.map((p) => p.slug);
-    aAll.push(metricsFor(test.map((p) => predictA(book, p, snapshot.as_of)), actual, slugs));
+    aRawAll.push(metricsFor(test.map((p) => predictA(book, p, snapshot.as_of)), actual, slugs));
+    aCapAll.push(metricsFor(test.map((p) => predictShipped(book, p, snapshot.as_of, true)), actual, slugs));
     bAll.push(metricsFor(test.map((p) => predictB(curve, p)), actual, slugs));
     cAll.push(metricsFor(test.map((p) => p.tvl_usd), actual, slugs));
   }
+  const aRaw = meanMetrics(aRawAll);
+  const aCap = meanMetrics(aCapAll);
+  const capShipped = aRaw.ndcg - aCap.ndcg <= 0.005 && aCap.logerr <= aRaw.logerr;
+  // Rank-range coverage with the shipped variant: bootstrap the train book 200 times,
+  // rank the held-out peers by prediction, and ask whether each peer's realized
+  // cap-rank among the held-out set lands inside its bootstrap rank range.
+  let covered = 0;
+  let total = 0;
+  for (let seed = 0; seed < splitsData.length; seed++) {
+    const { train, test } = splitsData[seed]!;
+    const rand = mulberry32(20261114 + 500 + seed);
+    const samples = new Map<string, number[]>();
+    for (const p of test) samples.set(p.slug, []);
+    for (let b = 0; b < 200; b++) {
+      const resample: SnapshotProtocol[] = [];
+      for (let i = 0; i < train.length; i++) resample.push(train[Math.floor(rand() * train.length)]!);
+      const book = buildBook(resample);
+      const scored = test
+        .map((p) => ({ slug: p.slug, raw: predictShipped(book, p, snapshot.as_of, capShipped) }))
+        .sort((x, y) => y.raw - x.raw || (x.slug < y.slug ? -1 : 1));
+      scored.forEach((entry, i) => samples.get(entry.slug)!.push(i + 1));
+    }
+    const realized = [...test].sort((x, y) => y.mcap_usd! - x.mcap_usd! || bySlugAsc(x, y));
+    realized.forEach((p, i) => {
+      const ranks = [...samples.get(p.slug)!].sort((x, y) => x - y);
+      total++;
+      if (i + 1 >= ranks[5]! && i + 1 <= ranks[194]!) covered++;
+    });
+  }
+  const coveragePct = total === 0 ? 0 : (covered / total) * 100;
+  // Time split: train on peers listed on or before the median listed_at, test after.
+  const dated = peers.filter((p) => p.listed_at !== null).sort((x, y) => (x.listed_at! < y.listed_at! ? -1 : x.listed_at! > y.listed_at! ? 1 : bySlugAsc(x, y)));
+  const medianListed = dated.length === 0 ? snapshot.as_of : dated[Math.floor(dated.length / 2)]!.listed_at!;
+  const timeTrain = dated.filter((p) => p.listed_at! <= medianListed);
+  const timeTest = dated.filter((p) => p.listed_at! > medianListed);
+  const timeBook = buildBook(timeTrain);
+  const timeCurve = fitSizeCurve(timeTrain);
+  const timeActual = timeTest.map((p) => p.mcap_usd!);
+  const timeSlugs = timeTest.map((p) => p.slug);
+  const time = {
+    a: metricsFor(timeTest.map((p) => predictShipped(timeBook, p, snapshot.as_of, capShipped)), timeActual, timeSlugs),
+    b: metricsFor(timeTest.map((p) => predictB(timeCurve, p)), timeActual, timeSlugs),
+    c: metricsFor(timeTest.map((p) => p.tvl_usd), timeActual, timeSlugs),
+    train: timeTrain.length,
+    test: timeTest.length,
+    median_listed: medianListed,
+    dated: dated.length,
+  };
   const population = snapshot.protocols
     .filter((p) => isLaunched(p) || (recordsNoToken(p) && p.tvl_usd > 0))
     .sort(bySlugAsc)
@@ -796,13 +969,30 @@ export function runValidation(snapshot: Snapshot): Validation {
     };
     aucs.push(aucOf(test.map(({ p }) => score(p)), test.map(({ label }) => label)));
   }
-  return { a: meanMetrics(aAll), b: meanMetrics(bAll), c: meanMetrics(cAll), auc: meanOf(aucs), splits: 20, odds_seeds: 10, peers: peers.length };
+  return {
+    a: capShipped ? aCap : aRaw,
+    b: meanMetrics(bAll),
+    c: meanMetrics(cAll),
+    time,
+    coverage_pct: coveragePct,
+    cap: {
+      shipped: capShipped,
+      ndcg_uncapped: aRaw.ndcg,
+      ndcg_capped: aCap.ndcg,
+      logerr_uncapped: aRaw.logerr,
+      logerr_capped: aCap.logerr,
+    },
+    auc: meanOf(aucs),
+    splits: 20,
+    odds_seeds: 10,
+    peers: peers.length,
+  };
 }
 
 // ---------------------------------------------------------------- board assembly
 
-/** Bootstrap rank and implied ranges: 60 seeded refits of the multiple book. */
-function bootstrapRanges(peers: SnapshotProtocol[], rows: SnapshotProtocol[], asOf: string): Map<string, { rankLo: number; rankHi: number; impLo: number; impHi: number }> {
+/** Bootstrap rank and implied ranges: 200 seeded refits, range = sorted[5]..sorted[194]. */
+function bootstrapRanges(peers: SnapshotProtocol[], rows: SnapshotProtocol[], asOf: string, capShipped: boolean): Map<string, { rankLo: number; rankHi: number; impLo: number; impHi: number }> {
   const rand = mulberry32(20261114);
   const rankSamples = new Map<string, number[]>();
   const impSamples = new Map<string, number[]>();
@@ -814,11 +1004,14 @@ function bootstrapRanges(peers: SnapshotProtocol[], rows: SnapshotProtocol[], as
     const f = factorsFor(p, asOf);
     return p.tvl_usd * f.momentum * f.maturity * f.breadth;
   });
-  for (let b = 0; b < 60; b++) {
+  for (let b = 0; b < 200; b++) {
     const resample: SnapshotProtocol[] = [];
     for (let i = 0; i < peers.length; i++) resample.push(peers[Math.floor(rand() * peers.length)]!);
     const book = buildBook(resample);
-    const scored = rows.map((p, i) => ({ slug: p.slug, raw: baseFactors[i]! * multipleFor(book, p.category).multiple }));
+    const scored = rows.map((p, i) => {
+      const raw0 = baseFactors[i]! * multipleFor(book, p.category).multiple;
+      return { slug: p.slug, raw: capShipped ? Math.min(raw0, CAP_MULTIPLE * p.tvl_usd) : raw0 };
+    });
     const ordered = [...scored].sort((x, y) => y.raw - x.raw || (x.slug < y.slug ? -1 : 1));
     ordered.forEach((entry, i) => {
       rankSamples.get(entry.slug)!.push(i + 1);
@@ -829,7 +1022,7 @@ function bootstrapRanges(peers: SnapshotProtocol[], rows: SnapshotProtocol[], as
   for (const p of rows) {
     const ranks = [...rankSamples.get(p.slug)!].sort((x, y) => x - y);
     const imps = [...impSamples.get(p.slug)!].sort((x, y) => x - y);
-    out.set(p.slug, { rankLo: ranks[2]!, rankHi: ranks[57]!, impLo: Math.max(1, Math.round(imps[2]!)), impHi: Math.max(1, Math.round(imps[57]!)) });
+    out.set(p.slug, { rankLo: ranks[5]!, rankHi: ranks[194]!, impLo: Math.max(1, Math.round(imps[5]!)), impHi: Math.max(1, Math.round(imps[194]!)) });
   }
   return out;
 }
@@ -844,20 +1037,41 @@ function peersFor(peers: SnapshotProtocol[], category: string | null): PeerRef[]
     .map((p) => ({ slug: p.slug, name: p.name, mcap_usd: p.mcap_usd!, ratio: p.mcap_usd! / p.tvl_usd }));
 }
 
+/** One set-aside group: count, largest-TVL example names, and a category breakdown. */
+function setAsideGroup(members: SnapshotProtocol[], exampleFilter: ((p: SnapshotProtocol) => boolean) | null): SetAsideGroup {
+  const byTvl = [...members].sort((x, y) => y.tvl_usd - x.tvl_usd || bySlugAsc(x, y));
+  const picked = exampleFilter === null ? byTvl : [...byTvl.filter(exampleFilter), ...byTvl.filter((p) => !exampleFilter(p))];
+  const counts = new Map<string, number>();
+  for (const p of members) counts.set(p.category ?? 'Uncategorised', (counts.get(p.category ?? 'Uncategorised') ?? 0) + 1);
+  return {
+    count: members.length,
+    examples: picked.slice(0, 8).map((p) => p.name),
+    by_category: [...counts.entries()].map(([category, count]) => ({ category, count })).sort((x, y) => y.count - x.count || (x.category < y.category ? -1 : 1)),
+  };
+}
+
 /** Build the ranked board and everything the dashboard renders. */
 export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData } {
   const peers = snapshot.protocols.filter(isLaunched).sort(bySlugAsc);
   const eligible = snapshot.protocols.filter(isEligible);
+  const validation = runValidation(snapshot);
+  const capShipped = validation.cap.shipped;
   const book = buildBook(peers);
   const curve = fitSizeCurve(peers);
   const rates = launchRates(snapshot);
   const watchlist = new Set(snapshot.watchlist);
-  const ranges = bootstrapRanges(peers, eligible, snapshot.as_of);
+  const ranges = bootstrapRanges(peers, eligible, snapshot.as_of, capShipped);
+
+  // Capital tiers read the ranked-TVL percentile: position among eligible by TVL.
+  const tvlOrder = [...eligible].sort((x, y) => y.tvl_usd - x.tvl_usd || bySlugAsc(x, y));
+  const capitalOf = new Map<string, number>();
+  tvlOrder.forEach((p, i) => capitalOf.set(p.slug, capitalFor(eligible.length === 0 ? 1 : i / eligible.length)));
 
   const scored = eligible.map((p) => {
     const info = multipleFor(book, p.category);
     const f = factorsFor(p, snapshot.as_of);
-    const raw = p.tvl_usd * info.multiple * f.momentum * f.maturity * f.breadth;
+    const raw0 = p.tvl_usd * info.multiple * f.momentum * f.maturity * f.breadth;
+    const raw = capShipped ? Math.min(raw0, CAP_MULTIPLE * p.tvl_usd) : raw0;
     return { p, info, f, raw };
   });
   scored.sort((x, y) => y.raw - x.raw || bySlugAsc(x.p, y.p));
@@ -866,10 +1080,11 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     const p = s.p;
     const implied = Math.max(1, Math.round(s.raw));
     const rateInfo = rates.get(p.category ?? '') ?? rates.get('')!;
-    const plan = farmPlan(p);
+    const plan = farmPlan(p, capitalOf.get(p.slug)!, s.f.age);
     const ev = rateInfo.rate * implied * 0.05 * Math.sqrt(plan.deposit / p.tvl_usd);
     const evStrict = rateInfo.rate * implied * 0.05 * (plan.deposit / p.tvl_usd);
     const netPerHour = (ev - plan.cost) / plan.hours;
+    const netProrata = (evStrict - plan.cost) / plan.hours;
     const range = ranges.get(p.slug)!;
     const signals: string[] = [];
     if (watchlist.has(p.slug)) signals.push('Watchlist');
@@ -893,10 +1108,14 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       breadth: s.f.breadth,
       implied_value_usd: implied,
       confidence: s.info.confidence,
+      conf_level: confLevel(s.info.catPeers, range.rankLo, range.rankHi),
       basis: s.info.basis,
       cat_peers: s.info.catPeers,
       fam_peers: s.info.famPeers,
       family: s.info.family,
+      med_g: s.info.medG,
+      med_f: s.info.medF,
+      med_c: s.info.medC,
       rank_lo: range.rankLo,
       rank_hi: range.rankHi,
       imp_lo: range.impLo,
@@ -904,6 +1123,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       launch_rate: rateInfo.rate,
       launch_n: rateInfo.n,
       deposit: plan.deposit,
+      capital: plan.deposit,
+      hold_days: plan.holdDays,
       primary_chain: plan.primary,
       secondary_chain: plan.secondary,
       farm_cost: plan.cost,
@@ -911,6 +1132,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       ev,
       ev_strict: evStrict,
       net_per_hour: netPerHour,
+      net_prorata: netProrata,
       verdict: netPerHour >= 10 ? 'FARM' : netPerHour >= 1 ? 'MAYBE' : 'SKIP',
       curve_pred: Math.max(1, Math.round(predictB(curve, p))),
       signals,
@@ -921,6 +1143,13 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
 
   const coverage = coverageBuckets(snapshot);
   const covered = snapshot.watchlist.filter((slug) => board.some((r) => r.slug === slug)).length;
+  const excludedMembers = snapshot.protocols.filter((p) => p.tvl_usd > 0 && !isLaunched(p) && recordsNoToken(p) && !isEligible(p));
+  const tokenNoCapMembers = snapshot.protocols.filter((p) => p.tvl_usd > 0 && !isLaunched(p) && !recordsNoToken(p));
+  const noTvlMembers = snapshot.protocols.filter((p) => p.tvl_usd <= 0);
+  const wrappedLike = (p: SnapshotProtocol): boolean =>
+    (p.category !== null && ['Bridge', 'Canonical Bridge', 'Liquid Staking', 'Liquid Restaking', 'Restaked BTC'].includes(p.category)) ||
+    /\b(wrapped|staked|staking|bridge)\b/i.test(p.name) ||
+    /^w[A-Z]/.test(p.name);
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -932,18 +1161,31 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     median_multiple: median(board.map((r) => r.multiple)),
     coverage,
     curve: { a: curve.a, b: curve.b, offsets: curve.offsets, peer_count: peers.length },
-    validation: runValidation(snapshot),
+    validation,
     self_check: {
       ranks_ok: board.every((r, i) => r.rank === i + 1),
       non_rising: board.every((r, i) => i === 0 || r.implied_value_usd <= board[i - 1]!.implied_value_usd),
       watchlist_covered: `${covered}/${snapshot.watchlist.length}`,
-      farm_ok: board.every((r) => r.farm_steps.length >= 3 && r.farm_steps.length <= 12 && r.farm_steps.every((s) => s.trim().length >= 20 && s.trim().length <= 600)),
+      farm_ok: board.every(
+        (r) =>
+          r.farm_steps.length === 10 &&
+          r.farm_steps.every((s) => s.trim().length >= 20 && s.trim().length <= 600 && s.includes('Cost:') && s.includes('Time:')),
+      ),
       coverage_ok: coverage.reduce((sum, b) => sum + b.count, 0) === snapshot.protocols.length,
     },
     gas: GAS_USD,
     categories: [...new Set(board.map((r) => r.category ?? 'Uncategorised'))].sort(),
     chains: [...new Set(board.flatMap((r) => r.chains))].sort(),
-    peers_all: peers.map((p) => ({ slug: p.slug, name: p.name, category: p.category, tvl_usd: p.tvl_usd, mcap_usd: p.mcap_usd! })),
+    cap_shipped: capShipped,
+    bootstrap_refits: 200,
+    yardsticks: peers
+      .map((p) => ({ slug: p.slug, name: p.name, category: p.category, chains: p.chains, tvl_usd: p.tvl_usd, mcap_usd: p.mcap_usd!, ratio: p.mcap_usd! / p.tvl_usd }))
+      .sort((x, y) => y.mcap_usd - x.mcap_usd || (x.slug < y.slug ? -1 : 1)),
+    set_aside: {
+      excluded: setAsideGroup(excludedMembers, wrappedLike),
+      token_no_cap: setAsideGroup(tokenNoCapMembers, null),
+      no_tvl: setAsideGroup(noTvlMembers, null),
+    },
     rows: board,
   };
   return { board, radar };
@@ -960,10 +1202,11 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
     seen.add(r.slug);
     if (r.name.trim().length === 0) return `${r.slug} has an empty name`;
     if (!Number.isSafeInteger(r.implied_value_usd) || r.implied_value_usd <= 0 || r.implied_value_usd > 100_000_000_000_000) return `${r.slug} has implied value ${r.implied_value_usd}`;
-    if (r.farm_steps.length < 3 || r.farm_steps.length > 12) return `${r.slug} has ${r.farm_steps.length} farm steps`;
+    if (r.farm_steps.length !== 10) return `${r.slug} has ${r.farm_steps.length} farm steps, expected 10`;
     for (const s of r.farm_steps) {
       const len = s.trim().length;
       if (len < 20 || len > 600) return `${r.slug} has a farm step of ${len} characters`;
+      if (!s.includes('Cost:') || !s.includes('Time:')) return `${r.slug} has a farm step without Cost and Time`;
     }
   }
   const missing = snapshot.watchlist.filter((s) => !seen.has(s));

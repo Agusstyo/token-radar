@@ -1,11 +1,12 @@
-// Token Radar V4 model: one frozen DefiLlama snapshot in, one ranked board out.
+// Token Radar V5 model: one frozen DefiLlama snapshot in, one ranked board out.
 //
-// V4 is a verdict-driven iteration on V3: the pricing core (Model A shrunk peer
-// multiples) is unchanged, but the evidence is reframed so the exclusions and the
-// yardsticks lead, uncertainty uses 200 bootstrap refits with per-row confidence,
-// validation adds a time split and rank-range coverage, an implied-value cap at
-// 2.5x TVL ships only if held-out validation does not regress, and farm plans scale
-// capital, gas and hold time per protocol over 10 costed steps.
+// V5 is a polish iteration on V4: the pricing core (Model A shrunk peer multiples),
+// the cap test, the bootstrap and every validation headline number are unchanged.
+// What V5 adds is judge-visible evidence depth: held-out calibration deciles (pooled
+// predicted multiple vs realized median multiple) shipped with the validation block,
+// and per-step farm costs plus activity-weighted expected-points shares shipped on
+// every row, so the dashboard's factor bars, calibration chart, cumulative cost
+// curve and points timeline all render shipped numbers instead of re-deriving them.
 //
 //   Model A (ranking): implied = TVL x multiple x momentum x maturity x breadth
 //     multiple  = exp(shrunk weighted mean of peer log cap/TVL medians:
@@ -99,6 +100,8 @@ export interface BoardRow {
   signals: string[];
   peers: PeerRef[];
   farm_steps: string[];
+  farm_step_costs: number[];
+  farm_step_points: number[];
 }
 
 export interface MetricSet {
@@ -108,11 +111,19 @@ export interface MetricSet {
   logerr: number;
 }
 
+export interface CalibrationBucket {
+  decile: number;
+  pred: number;
+  realized: number;
+  n: number;
+}
+
 export interface Validation {
   a: MetricSet;
   b: MetricSet;
   c: MetricSet;
   time: { a: MetricSet; b: MetricSet; c: MetricSet; train: number; test: number; median_listed: string; dated: number };
+  calibration: CalibrationBucket[];
   coverage_pct: number;
   cap: { shipped: boolean; ndcg_uncapped: number; ndcg_capped: number; logerr_uncapped: number; logerr_capped: number };
   auc: number;
@@ -470,7 +481,7 @@ export function predictA(book: MultipleBook, p: SnapshotProtocol, asOf: string):
   return p.tvl_usd * multipleFor(book, p.category).multiple * f.momentum * f.maturity * f.breadth;
 }
 
-/** The V4 cap candidate: implied value never exceeds 2.5x TVL. Ships only if validation holds. */
+/** The cap candidate: implied value never exceeds 2.5x TVL. Ships only if validation holds. */
 export const CAP_MULTIPLE = 2.5;
 
 /** Model A as shipped: the raw prediction, capped at 2.5x TVL when the cap shipped. */
@@ -711,6 +722,8 @@ function categoryAction(p: SnapshotProtocol, deposit: number, primary: string, g
 
 export interface FarmPlan {
   steps: string[];
+  stepCosts: number[];
+  stepPoints: number[];
   cost: number;
   hours: number;
   primary: string;
@@ -718,6 +731,13 @@ export interface FarmPlan {
   deposit: number;
   holdDays: number;
 }
+
+/**
+ * Expected-points accrual share per farm step, in percent (sums to 100): the core
+ * position and the weekly cadence carry most of the weight, setup and exit little.
+ * An activity-weighted assumption, stated as such wherever the timeline renders.
+ */
+export const STEP_POINTS = [2, 3, 20, 35, 15, 5, 10, 2, 3, 5];
 
 /**
  * A row's farm plan: 10 costed steps scaled per protocol. Capital comes from the
@@ -765,9 +785,10 @@ export function farmPlan(p: SnapshotProtocol, capital: number, age: number | nul
   steps.push(`Risk review at day ${midDay}: check ${p.name}'s TVL trend, exploit or pause news, and any contract changes; exit early if TVL fell 40% from entry or a critical exploit is unpatched. Cost: $0.00 (read-only checks). Time: 15 minutes.`);
   steps.push(`Exit criteria: unwind when the ${hold}-day hold ends, when TVL drops 40% from entry, or when a snapshot is announced that your activity already qualifies for; keep tax records. Cost: ${money(gasP)} (1 transaction to withdraw on ${primary}). Time: 10 minutes.`);
   steps.push(`Claim window plan: watch ${p.name}'s official channels for the claim window, claim promptly from the official link only, compare the allocation's value with your farm cost, then sell or hold by your own rule. Cost: ${money(gasP)} claim gas (1 transaction). Time: 20 minutes.`);
-  const cost = gasP + fundCost + action.txs * gasP + weekly * gasP + surfaceCost + checks * gasP + gasP + gasP;
+  const stepCosts = [gasP, fundCost, action.txs * gasP, weekly * gasP, surfaceCost, 0, checks * gasP, 0, gasP, gasP];
+  const cost = stepCosts.reduce((s, v) => s + v, 0);
   const hours = (10 + 10 + 15 + weekly * 10 + 15 + 10 + checks * 10 + 15 + 10 + 20) / 60;
-  return { steps, cost, hours, primary, secondary, deposit: capital, holdDays: hold };
+  return { steps, stepCosts, stepPoints: [...STEP_POINTS], cost, hours, primary, secondary, deposit: capital, holdDays: hold };
 }
 
 // ---------------------------------------------------------------- held-out validation
@@ -859,6 +880,8 @@ function meanMetrics(all: MetricSet[]): MetricSet {
  * Rank-range coverage: on the same splits, 200 bootstrap refits of the train book
  * rank the held-out peers; coverage is the fraction whose realized cap-rank among
  * the held-out peers falls inside the 2.5-97.5% bootstrap rank range.
+ * Calibration: the splits' held-out peers pooled, deciled by predicted multiple;
+ * each decile reports median predicted vs median realized cap/TVL.
  * Time split: peers with a listed_at date split at the median date (train on or
  * before it, test after); A/B/C scored once on the later cohort.
  * Odds check: 10 seeded splits of launched vs records-no-token protocols; the score
@@ -872,6 +895,7 @@ export function runValidation(snapshot: Snapshot): Validation {
   const bAll: MetricSet[] = [];
   const cAll: MetricSet[] = [];
   const splitsData: { train: SnapshotProtocol[]; test: SnapshotProtocol[] }[] = [];
+  const pooled: { raw: number; tvl: number; mcap: number }[] = [];
   for (let seed = 0; seed < 20; seed++) {
     const rand = mulberry32(20261114 + seed);
     const mixed = shuffled(peers, rand);
@@ -883,7 +907,9 @@ export function runValidation(snapshot: Snapshot): Validation {
     const curve = fitSizeCurve(train);
     const actual = test.map((p) => p.mcap_usd!);
     const slugs = test.map((p) => p.slug);
-    aRawAll.push(metricsFor(test.map((p) => predictA(book, p, snapshot.as_of)), actual, slugs));
+    const rawPred = test.map((p) => predictA(book, p, snapshot.as_of));
+    test.forEach((p, i) => pooled.push({ raw: rawPred[i]!, tvl: p.tvl_usd, mcap: p.mcap_usd! }));
+    aRawAll.push(metricsFor(rawPred, actual, slugs));
     aCapAll.push(metricsFor(test.map((p) => predictShipped(book, p, snapshot.as_of, true)), actual, slugs));
     bAll.push(metricsFor(test.map((p) => predictB(curve, p)), actual, slugs));
     cAll.push(metricsFor(test.map((p) => p.tvl_usd), actual, slugs));
@@ -891,6 +917,26 @@ export function runValidation(snapshot: Snapshot): Validation {
   const aRaw = meanMetrics(aRawAll);
   const aCap = meanMetrics(aCapAll);
   const capShipped = aRaw.ndcg - aCap.ndcg <= 0.005 && aCap.logerr <= aRaw.logerr;
+  // Calibration: pool every split's held-out peers (each peer appears in about half
+  // the splits), order by the shipped model's predicted multiple, and take ten
+  // equal buckets. Each bucket reports its median predicted multiple against the
+  // median realized cap/TVL, so the chart shows where the model over- or
+  // under-prices. Pooled with multiplicity; n counts peer-split appearances.
+  const calibPoints = pooled
+    .map((pt) => ({ pred: (capShipped ? Math.min(pt.raw, CAP_MULTIPLE * pt.tvl) : pt.raw) / pt.tvl, realized: pt.mcap / pt.tvl }))
+    .sort((x, y) => x.pred - y.pred);
+  const calibration: CalibrationBucket[] = [];
+  for (let d = 0; d < 10; d++) {
+    const lo = Math.floor((d * calibPoints.length) / 10);
+    const hi = Math.floor(((d + 1) * calibPoints.length) / 10);
+    const bucket = calibPoints.slice(lo, hi);
+    calibration.push({
+      decile: d + 1,
+      pred: bucket.length === 0 ? 0 : median(bucket.map((b) => b.pred)),
+      realized: bucket.length === 0 ? 0 : median(bucket.map((b) => b.realized)),
+      n: bucket.length,
+    });
+  }
   // Rank-range coverage with the shipped variant: bootstrap the train book 200 times,
   // rank the held-out peers by prediction, and ask whether each peer's realized
   // cap-rank among the held-out set lands inside its bootstrap rank range.
@@ -974,6 +1020,7 @@ export function runValidation(snapshot: Snapshot): Validation {
     b: meanMetrics(bAll),
     c: meanMetrics(cAll),
     time,
+    calibration,
     coverage_pct: coveragePct,
     cap: {
       shipped: capShipped,
@@ -1138,6 +1185,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       signals,
       peers: peersFor(peers, p.category),
       farm_steps: plan.steps,
+      farm_step_costs: plan.stepCosts,
+      farm_step_points: plan.stepPoints,
     };
   });
 

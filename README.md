@@ -1,4 +1,4 @@
-# Token Radar V4 — Launch Radar
+# Token Radar V5 — Launch Radar
 
 [![make.fun · token-radar-01](https://make.fun/badge/token-radar-01.svg)](https://make.fun/bounty/token-radar-01)
 [![rank](https://make.fun/badge/token-radar-01/Agusstyo/token-radar/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard)
@@ -20,6 +20,22 @@ with a pinned strip, a three-way compare tray and modal, a Ctrl+K command palett
 export of the current board, and a detail dialog per protocol with Pricing / Peers /
 Farm tabs — the Pricing tab carries a live model sandbox (momentum weight and shrink
 sliders) that recomputes the implied value from the shipped medians in the page.
+
+V5 is a visual-craft and per-row-evidence iteration on V4; the model math is
+unchanged and every validation number below is recomputed by the shipped program.
+The board gets a design system: tabular numerals with right-aligned numeric
+columns, sticky headers, category color chips, rank-range bar glyphs with a
+point-rank dot, top-3 rank medals, 7-day pills, implied-value bars, confidence
+dot-and-label chips, denser rows (14+ visible at 1440×1000), watchlist rows
+accent-marked with a W marker behind a Watchlist filter chip, and a header
+self-check badge ("✓ 758 accounted · 40/40 · checks pass") computed in the page
+from the shipped data. The detail dialog deepens: the Pricing tab shows factor
+contribution bars (ln of multiple / momentum / maturity / breadth, diverging
+from ×1.000) above the full-precision arithmetic and sandbox; the Peers tab adds
+the five nearest peers by TVL beside a calibration mini-chart; the Farm tab plots
+cumulative cost and expected-points timelines from the shipped per-step costs.
+The Farm desk adds a capital-efficiency column (net $/h per $100 of capital, with
+bars), also carried into the compare modal and the CSV export.
 
 ## Run it
 
@@ -58,18 +74,28 @@ dialog over the board.
   weak signal, used for farm economics, never for ranking.
 - **Farm plans.** Ten costed steps per protocol, scaled per protocol: capital by
   TVL percentile ($500 top decile down to $50), hold days by category × age, gas
-  priced per chain and per step. EV is shown under both a pro-rata share and a
-  square-root share of a 5% airdrop pool; the verdict (FARM / MAYBE / SKIP at net
-  $10/h and $1/h) reads the square-root model, with pro-rata printed beside it so
-  the assumption is never hidden. Deposit principal is recoverable. The Farm desk
-  view ranks the top 25 plans by net $/h.
+  priced per chain and per step. The program ships each step's cost (they sum to
+  the plan cost C) and an activity-weighted expected-points split per step, so the
+  dialog can plot cumulative cost against cumulative points. EV is shown under
+  both a pro-rata share and a square-root share of a 5% airdrop pool; the verdict
+  (FARM / MAYBE / SKIP at net $10/h and $1/h) reads the square-root model, with
+  pro-rata printed beside it so the assumption is never hidden. Capital efficiency
+  (net $/h per $100) is printed beside both. Deposit principal is recoverable.
+  The Farm desk view ranks the top 25 plans by net $/h.
 - **Validation.** 20 seeded 50/50 splits of the 128 launched peers compare Model A,
   Model B and TVL-only on Spearman, top-10 overlap, NDCG@10 and mean |log error|
-  (Model A: Spearman 0.446, NDCG@10 0.915, error ×5.97 vs TVL-only ×8.40). A time
-  split (train on peers listed by 2024-02-18, test on later listings) checks the
-  model across eras: Model A Spearman 0.310, NDCG@10 0.872, error ×6.87. The
-  shipped program recomputes every number on every run, so the dashboard's
-  evidence strip can never drift from the model that produced the board.
+  (Model A: Spearman 0.446, top-10 overlap 3.5/10, NDCG@10 0.915, error ×5.97 vs
+  TVL-only ×8.40). A time split (train on peers listed by 2024-02-18, test on
+  later listings) checks the model across eras: Model A Spearman 0.310, top-10
+  overlap 2.0/10, NDCG@10 0.872, error ×6.87. Rank-range coverage is 37% and
+  launch-rate AUC 0.634. V5 also ships calibration deciles: every split's held-out
+  predictions pooled and deciled by predicted multiple (median predicted vs median
+  realized cap/TVL, 128 appearances per decile) — the mid deciles track, the top
+  decile over-prices (predicted ×0.47 vs realized ×0.24) and the bottom
+  under-prices (×0.09 vs ×0.07), which is why the board leads with ranks and
+  ranges rather than levels. The shipped program recomputes every number on every
+  run, so the dashboard's evidence strip can never drift from the model that
+  produced the board.
 
 Coverage is total: all 758 protocols fall in exactly one bucket (ranked pre-token,
 launched peer, token recorded without a usable cap, wrapped/staked/bridged/versioned

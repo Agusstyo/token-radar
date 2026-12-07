@@ -1,4 +1,4 @@
-// Token Radar V4 entrypoint (Node 22, standard library only, TypeScript run directly).
+// Token Radar V5 entrypoint (Node 22, standard library only, TypeScript run directly).
 //
 // Reads the frozen snapshot (--input <file|dir>, default /input), builds the radar with
 // lib/model.ts, self-checks the board against the gate's rules, and writes to the output
@@ -86,9 +86,11 @@ writeFileSync(
 
 const covered = board.filter((r) => r.watchlist).length;
 const rankOne = board[0]!;
+const topDecile = radar.validation.calibration[radar.validation.calibration.length - 1]!;
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols scanned, ${board.length} pre-token rows ranked, watchlist covered ${covered}/${snapshot.watchlist.length}; ` +
-    `200 bootstrap refits, rank-range coverage ${radar.validation.coverage_pct.toFixed(1)}%, 2.5xTVL cap ${radar.cap_shipped ? 'shipped' : 'not shipped'}\n`,
+    `200 bootstrap refits, rank-range coverage ${radar.validation.coverage_pct.toFixed(1)}%, 2.5xTVL cap ${radar.cap_shipped ? 'shipped' : 'not shipped'}; ` +
+    `calibration top decile predicted x${topDecile.pred.toFixed(2)} vs realized x${topDecile.realized.toFixed(2)}\n`,
 );
 process.stdout.write(
   `token radar: rank 1 is ${rankOne.name} (${rankOne.slug}) at $${rankOne.implied_value_usd.toLocaleString('en-US')} implied; ` +

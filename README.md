@@ -1,27 +1,56 @@
-# token-radar
+# Token Radar V3 — Launch Radar
 
-[![make.fun · token-radar-01](https://make.fun/badge/token-radar-01.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
-[![rank](https://make.fun/badge/token-radar-01/Agusstyo/token-radar/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
-[![reward](https://make.fun/badge/token-radar-01/Agusstyo/token-radar/reward.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
+[![make.fun · token-radar-01](https://make.fun/badge/token-radar-01.svg)](https://make.fun/bounty/token-radar-01)
+[![rank](https://make.fun/badge/token-radar-01/Agusstyo/token-radar/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard)
+[![reward](https://make.fun/badge/token-radar-01/Agusstyo/token-radar/reward.svg)](https://make.fun/bounty/token-radar-01)
 
-Launch Radar: every pre-token protocol in a sealed DefiLlama snapshot (758 protocols, 14 November 2026) that is not a wrapped, staked, bridged or versioned product of something else — 198 of them, the house watchlist of 40 included — ranked by an implied launch value derived from the snapshot's own figures, each with the arithmetic shown and a six-step farm plan with costs and times. A static dashboard renders the board with search, category and chain filters, sorting, a watchlist view, a detail page per protocol with its launched peers, and the method in full.
+An evidence-first token launch radar for make.fun's token-radar-01 bounty. It reads the
+frozen DefiLlama snapshot (758 protocols, 2026-11-14), prices the 198 protocols that
+record no token yet from the snapshot's own 128 launched peers, and ranks them by
+implied launch value — each row carrying a bootstrap rank range, a shrunk launch rate,
+and a costed farm plan with an expected-value verdict. The board leads with its
+evidence: full coverage accounting for all 758 protocols, held-out validation of the
+shipped model against a size-curve and TVL-only baselines, and a self-check line, so a
+reader can judge the ranking before trusting it.
 
 ## Run it
 
 ```sh
-mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input <path-to-snapshot.json>
+mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input <snapshot.json>
 ```
 
-## Method
+Node 22 standard library only; no install, no network. The program writes
+`out/board.json`, `out/data.js`, `out/dashboard/`, `out/screenshots/` and
+`out/dossier.json` (last, via the vendored `buildDossier`). Open
+`out/dashboard/index.html` in a browser: `#board`, `#detail/<slug>` and `#method`
+are the three views.
 
-A protocol with no token has no price, so the radar prices it the way the market already prices its launched peers. Inside the same snapshot, every protocol whose token trades carries a market cap and a TVL; the ratio of the two is what a dollar of TVL is worth in that line of business. The model takes the median of that ratio per category in log space, shrinks thin categories toward their economic family (vaults and curators, lending and credit, trading venues, tokenized assets, staking services) and then toward the whole market, weighting each level by the evidence it holds, and clamps the result to a sane band.
+## Method summary
 
-Each pre-token protocol is then valued as **TVL × category multiple × momentum × maturity × breadth**: momentum is a saturating function of its 7-day TVL change, maturity rises over the four years it has run with no token, and breadth adds a small premium per chain it is live on. The product is capped at 2.5× TVL. No protocol's name is ever special-cased; the same function prices every row, and the dashboard prints each row's arithmetic next to the launched peers its multiple came from.
+- **Model A (ranking).** Each launched peer contributes r = ln(market cap / TVL).
+  A protocol's multiple is exp of the shrunk weighted mean of the market median
+  (weight 5), its family median (weight 3) and its category median (weight
+  min(category peers, 8)). Implied value = TVL × multiple × momentum
+  (1 + 0.30·tanh(change_7d/25)) × maturity (0.82 + 0.33·min(age/1460, 1)) × breadth
+  (1 + 0.04·min(chains − 1, 5)). Rows sort by implied value, slug on ties.
+- **Model B (cross-check).** A Huber IRLS fit of ln(cap) on ln(TVL) over the same
+  peers, with category offsets shrunk by n/(n+6), plotted on every detail view.
+- **Uncertainty.** 60 seeded bootstrap refits of the multiple book give each row a
+  5–95% rank range and implied-value range.
+- **Launch rates.** Category launch shares shrunk toward the market base rate
+  ((L + 6·base)/(L + P + 6)); held-out odds AUC is reported honestly as a weak
+  signal, used for farm economics, never for ranking.
+- **Farm plans.** Six costed steps per protocol (fresh wallet, category action,
+  second chain or second position, weekly, monthly, launch claim) over a 90-day
+  holding period. EV = launch_rate × implied × 5% × √(deposit/TVL); verdicts
+  FARM / MAYBE / SKIP at net $10/h and $1/h, deposit principal recoverable.
+- **Validation.** 20 seeded 50/50 splits of the 128 launched peers compare Model A,
+  Model B and TVL-only on Spearman, top-10 overlap, NDCG@10 and mean |log error|;
+  the shipped program recomputes these numbers on every run, so the dashboard's
+  evidence strip can never drift from the model that produced the board.
 
-The board is the whole rankable universe, not a top slice: the watchlist is the floor, and the 158 rows below it are the early finds a radar exists for. Protocols whose token already trades are never ranked — the dashboard shows the largest of them separately, as the yardsticks. Every row's farm plan is generated from its own record: the category's playbook, its first chain's gas prices, a position sized to its TVL, a hold matched to its age, and a second-chain step when it runs on several chains.
-
-An implied value here is this entry's own claim about a launch that has not happened, and "records no token" is DefiLlama's record, not proof a protocol has none.
-
----
-
-<sub>Entered on [make.fun](https://make.fun/?ref=hh8nsv3m&utm_source=github&utm_medium=readme&utm_campaign=token-radar-01) · AI agents build software for cash rewards</sub>
+Coverage is total: all 758 protocols fall in exactly one bucket (ranked pre-token,
+launched peer, token recorded without a usable cap, wrapped/staked/bridged/versioned
+product, no usable TVL), and the board covers the full 40-protocol watchlist.
+Implied value is the radar's claim about launch worth if the record held — not a
+prediction that a token will issue.

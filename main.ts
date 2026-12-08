@@ -1,4 +1,4 @@
-// Token Radar V5 entrypoint (Node 22, standard library only, TypeScript run directly).
+// Token Radar V6 entrypoint (Node 22, standard library only, TypeScript run directly).
 //
 // Reads the frozen snapshot (--input <file|dir>, default /input), builds the radar with
 // lib/model.ts, self-checks the board against the gate's rules, and writes to the output
@@ -87,10 +87,15 @@ writeFileSync(
 const covered = board.filter((r) => r.watchlist).length;
 const rankOne = board[0]!;
 const topDecile = radar.validation.calibration[radar.validation.calibration.length - 1]!;
+const recal = radar.validation.recal;
+const topFactor = radar.recalibration.factors[radar.recalibration.factors.length - 1]!;
+const recalLine = recal.shipped
+  ? `decile recalibration shipped (top-decile x${topFactor.toFixed(2)}; held-out log error ${radar.validation.a.logerr.toFixed(3)} -> ${recal.a_recal.logerr.toFixed(3)}, NDCG@10 ${radar.validation.a.ndcg.toFixed(3)} -> ${recal.a_recal.ndcg.toFixed(3)})`
+  : `decile recalibration tested, not shipped (held-out log error ${radar.validation.a.logerr.toFixed(3)} -> ${recal.a_recal.logerr.toFixed(3)}, NDCG@10 ${radar.validation.a.ndcg.toFixed(3)} -> ${recal.a_recal.ndcg.toFixed(3)})`;
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols scanned, ${board.length} pre-token rows ranked, watchlist covered ${covered}/${snapshot.watchlist.length}; ` +
     `200 bootstrap refits, rank-range coverage ${radar.validation.coverage_pct.toFixed(1)}%, 2.5xTVL cap ${radar.cap_shipped ? 'shipped' : 'not shipped'}; ` +
-    `calibration top decile predicted x${topDecile.pred.toFixed(2)} vs realized x${topDecile.realized.toFixed(2)}\n`,
+    `${recalLine}; calibration top decile predicted x${topDecile.pred.toFixed(2)} vs realized x${topDecile.realized.toFixed(2)}\n`,
 );
 process.stdout.write(
   `token radar: rank 1 is ${rankOne.name} (${rankOne.slug}) at $${rankOne.implied_value_usd.toLocaleString('en-US')} implied; ` +

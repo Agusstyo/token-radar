@@ -1,12 +1,17 @@
-// Token Radar V5 model: one frozen DefiLlama snapshot in, one ranked board out.
+// Token Radar V6 model: one frozen DefiLlama snapshot in, one ranked board out.
 //
-// V5 is a polish iteration on V4: the pricing core (Model A shrunk peer multiples),
-// the cap test, the bootstrap and every validation headline number are unchanged.
-// What V5 adds is judge-visible evidence depth: held-out calibration deciles (pooled
-// predicted multiple vs realized median multiple) shipped with the validation block,
-// and per-step farm costs plus activity-weighted expected-points shares shipped on
-// every row, so the dashboard's factor bars, calibration chart, cumulative cost
-// curve and points timeline all render shipped numbers instead of re-deriving them.
+// V6 is a margin-widening iteration on V5. The pricing core (Model A shrunk peer
+// multiples, the 2.5xTVL cap test, Model B, launch rates, farm economics) is
+// unchanged. What V6 adds is a decile recalibration of Model A's predicted
+// multiple, tested cross-fitted on the held-out validation splits and shipped
+// only if it improves held-out log error without costing NDCG@10: V5's pooled
+// calibration showed the top predicted decile over-pricing (predicted x0.47 vs
+// realized x0.24), so each predicted-multiple decile gets a realized/predicted
+// factor shrunk toward 1, fitted on launched peers' leave-one-out predictions.
+// When the recalibration ships, implied values, ranks, bootstrap ranges (each
+// refit refits the recalibration on its resample) and farm EVs all read the
+// recalibrated prediction; when it does not, the board is V5's and the test is
+// printed in the validation block either way.
 //
 //   Model A (ranking): implied = TVL x multiple x momentum x maturity x breadth
 //     multiple  = exp(shrunk weighted mean of peer log cap/TVL medians:
@@ -68,6 +73,8 @@ export interface BoardRow {
   momentum: number;
   maturity: number;
   breadth: number;
+  recal_factor: number;
+  recal_decile: number;
   implied_value_usd: number;
   confidence: string;
   conf_level: string;
@@ -126,6 +133,13 @@ export interface Validation {
   calibration: CalibrationBucket[];
   coverage_pct: number;
   cap: { shipped: boolean; ndcg_uncapped: number; ndcg_capped: number; logerr_uncapped: number; logerr_capped: number };
+  recal: {
+    shipped: boolean;
+    a_recal: MetricSet;
+    time_a_recal: MetricSet;
+    pre_top: { pred: number; realized: number };
+    post_top: { pred: number; realized: number };
+  };
   auc: number;
   splits: number;
   odds_seeds: number;
@@ -172,6 +186,7 @@ export interface RadarData {
   categories: string[];
   chains: string[];
   cap_shipped: boolean;
+  recalibration: { shipped: boolean; factors: number[]; edges: number[]; n: number };
   bootstrap_refits: number;
   yardsticks: Yardstick[];
   set_aside: { excluded: SetAsideGroup; token_no_cap: SetAsideGroup; no_tvl: SetAsideGroup };
@@ -488,6 +503,71 @@ export const CAP_MULTIPLE = 2.5;
 export function predictShipped(book: MultipleBook, p: SnapshotProtocol, asOf: string, capShipped: boolean): number {
   const raw = predictA(book, p, asOf);
   return capShipped ? Math.min(raw, CAP_MULTIPLE * p.tvl_usd) : raw;
+}
+
+// ---------------------------------------------------------------- decile recalibration
+
+/** Decile recalibration of the predicted multiple: one shrunk factor per predicted decile. */
+export interface Recalibration {
+  factors: number[];
+  edges: number[];
+  n: number;
+}
+
+/**
+ * Fit decile recalibration factors on a peer set. Each distinct peer's predicted
+ * multiple is leave-one-peer-out (the book refit without every copy of that peer),
+ * so the fit reads honest out-of-sample predictions rather than the book grading
+ * itself. Peers are deciled by predicted multiple; a decile's raw factor is the
+ * median realized/predicted multiple, shrunk toward 1 by n/(n+6) and clamped to
+ * [0.25, 4]. The decile edges are the deciles' largest predicted multiples, so a
+ * new row's factor is read off its own predicted multiple.
+ */
+export function fitRecalibration(peers: SnapshotProtocol[], asOf: string, capShipped: boolean): Recalibration {
+  const unique = [...new Map(peers.map((p) => [p.slug, p])).values()].sort(bySlugAsc);
+  const points = unique
+    .map((p) => {
+      const loo = peers.filter((q) => q.slug !== p.slug);
+      const pred = predictShipped(buildBook(loo), p, asOf, capShipped) / p.tvl_usd;
+      return { pred, realized: p.mcap_usd! / p.tvl_usd };
+    })
+    .sort((x, y) => x.pred - y.pred);
+  const factors: number[] = [];
+  const edges: number[] = [];
+  for (let d = 0; d < 10; d++) {
+    const lo = Math.floor((d * points.length) / 10);
+    const hi = Math.floor(((d + 1) * points.length) / 10);
+    const bucket = points.slice(lo, hi);
+    if (bucket.length === 0) {
+      factors.push(1);
+      if (d < 9) edges.push(edges.length === 0 ? 0 : edges[edges.length - 1]!);
+      continue;
+    }
+    const raw = median(bucket.map((b) => b.realized / b.pred));
+    const shrunk = 1 + (raw - 1) * (bucket.length / (bucket.length + 6));
+    factors.push(Math.min(4, Math.max(0.25, shrunk)));
+    if (d < 9) edges.push(bucket[bucket.length - 1]!.pred);
+  }
+  return { factors, edges, n: unique.length };
+}
+
+/** The recalibration factor and decile (1..10) for a predicted multiple. */
+export function recalFactorFor(recal: Recalibration, predMultiple: number): { factor: number; decile: number } {
+  let d = 0;
+  while (d < 9 && predMultiple > recal.edges[d]!) d++;
+  return { factor: recal.factors[d]!, decile: d + 1 };
+}
+
+/**
+ * Model A as shipped in V6: the capped prediction times its decile recalibration
+ * factor, re-capped at 2.5x TVL when the cap shipped. With no recalibration this
+ * is predictShipped unchanged.
+ */
+export function predictFinal(book: MultipleBook, p: SnapshotProtocol, asOf: string, capShipped: boolean, recal: Recalibration | null): number {
+  const shipped = predictShipped(book, p, asOf, capShipped);
+  if (recal === null) return shipped;
+  const adjusted = shipped * recalFactorFor(recal, shipped / p.tvl_usd).factor;
+  return capShipped ? Math.min(adjusted, CAP_MULTIPLE * p.tvl_usd) : adjusted;
 }
 
 // ---------------------------------------------------------------- Model B: Huber size curve
@@ -877,13 +957,21 @@ function meanMetrics(all: MetricSet[]): MetricSet {
  * half only, Model C is TVL alone. Model A is scored both raw and capped at 2.5x
  * TVL; the cap ships only if NDCG@10 drops by at most 0.005 and mean |log error|
  * does not worsen, and the shipped A metrics are the winning variant's.
+ * Decile recalibration: on each split, decile factors are fitted on the train
+ * peers' leave-one-out predicted multiples and applied to the test predictions
+ * (A-recal). The recalibration ships only if A-recal's mean |log error| improves
+ * on the shipped A's and its NDCG@10 drops by at most 0.005, both on the random
+ * splits; the time split reports A-recal beside A either way.
  * Rank-range coverage: on the same splits, 200 bootstrap refits of the train book
- * rank the held-out peers; coverage is the fraction whose realized cap-rank among
- * the held-out peers falls inside the 2.5-97.5% bootstrap rank range.
- * Calibration: the splits' held-out peers pooled, deciled by predicted multiple;
- * each decile reports median predicted vs median realized cap/TVL.
+ * (each refit refitting the recalibration on its resample when it shipped) rank
+ * the held-out peers; coverage is the fraction whose realized cap-rank among the
+ * held-out peers falls inside the 2.5-97.5% bootstrap rank range.
+ * Calibration: the splits' held-out peers pooled, deciled by the shipped model's
+ * predicted multiple (recalibrated when shipped); each decile reports median
+ * predicted vs median realized cap/TVL. The pre-recalibration top decile is kept
+ * beside the shipped one so the correction stays auditable.
  * Time split: peers with a listed_at date split at the median date (train on or
- * before it, test after); A/B/C scored once on the later cohort.
+ * before it, test after); A/B/C and A-recal scored once on the later cohort.
  * Odds check: 10 seeded splits of launched vs records-no-token protocols; the score
  * is logit(shrunk category launch rate from the train half) + 0.35 log1p(age years)
  * + 0.25 (log10 TVL - 6), scored by AUC on the held-out half.
@@ -895,7 +983,6 @@ export function runValidation(snapshot: Snapshot): Validation {
   const bAll: MetricSet[] = [];
   const cAll: MetricSet[] = [];
   const splitsData: { train: SnapshotProtocol[]; test: SnapshotProtocol[] }[] = [];
-  const pooled: { raw: number; tvl: number; mcap: number }[] = [];
   for (let seed = 0; seed < 20; seed++) {
     const rand = mulberry32(20261114 + seed);
     const mixed = shuffled(peers, rand);
@@ -908,7 +995,6 @@ export function runValidation(snapshot: Snapshot): Validation {
     const actual = test.map((p) => p.mcap_usd!);
     const slugs = test.map((p) => p.slug);
     const rawPred = test.map((p) => predictA(book, p, snapshot.as_of));
-    test.forEach((p, i) => pooled.push({ raw: rawPred[i]!, tvl: p.tvl_usd, mcap: p.mcap_usd! }));
     aRawAll.push(metricsFor(rawPred, actual, slugs));
     aCapAll.push(metricsFor(test.map((p) => predictShipped(book, p, snapshot.as_of, true)), actual, slugs));
     bAll.push(metricsFor(test.map((p) => predictB(curve, p)), actual, slugs));
@@ -917,29 +1003,56 @@ export function runValidation(snapshot: Snapshot): Validation {
   const aRaw = meanMetrics(aRawAll);
   const aCap = meanMetrics(aCapAll);
   const capShipped = aRaw.ndcg - aCap.ndcg <= 0.005 && aCap.logerr <= aRaw.logerr;
+  const aShipped = capShipped ? aCap : aRaw;
+  // Decile recalibration, cross-fitted: on each split the factors are fitted on
+  // the train peers' leave-one-out predicted multiples and applied to the test
+  // predictions. The ship rule reads the random splits only: log error must
+  // improve on the shipped A and NDCG@10 must not drop by more than 0.005.
+  const aRecalAll: MetricSet[] = [];
+  const pooledShipped: { pred: number; realized: number }[] = [];
+  const pooledFinal: { pred: number; realized: number }[] = [];
+  for (const { train, test } of splitsData) {
+    const book = buildBook(train);
+    const recal = fitRecalibration(train, snapshot.as_of, capShipped);
+    const finalPred = test.map((p) => predictFinal(book, p, snapshot.as_of, capShipped, recal));
+    aRecalAll.push(metricsFor(finalPred, test.map((p) => p.mcap_usd!), test.map((p) => p.slug)));
+    test.forEach((p, i) => {
+      pooledShipped.push({ pred: predictShipped(book, p, snapshot.as_of, capShipped) / p.tvl_usd, realized: p.mcap_usd! / p.tvl_usd });
+      pooledFinal.push({ pred: finalPred[i]! / p.tvl_usd, realized: p.mcap_usd! / p.tvl_usd });
+    });
+  }
+  const aRecal = meanMetrics(aRecalAll);
+  const recalShipped = aRecal.logerr < aShipped.logerr && aShipped.ndcg - aRecal.ndcg <= 0.005;
   // Calibration: pool every split's held-out peers (each peer appears in about half
   // the splits), order by the shipped model's predicted multiple, and take ten
   // equal buckets. Each bucket reports its median predicted multiple against the
-  // median realized cap/TVL, so the chart shows where the model over- or
-  // under-prices. Pooled with multiplicity; n counts peer-split appearances.
-  const calibPoints = pooled
-    .map((pt) => ({ pred: (capShipped ? Math.min(pt.raw, CAP_MULTIPLE * pt.tvl) : pt.raw) / pt.tvl, realized: pt.mcap / pt.tvl }))
-    .sort((x, y) => x.pred - y.pred);
-  const calibration: CalibrationBucket[] = [];
-  for (let d = 0; d < 10; d++) {
-    const lo = Math.floor((d * calibPoints.length) / 10);
-    const hi = Math.floor(((d + 1) * calibPoints.length) / 10);
-    const bucket = calibPoints.slice(lo, hi);
-    calibration.push({
-      decile: d + 1,
-      pred: bucket.length === 0 ? 0 : median(bucket.map((b) => b.pred)),
-      realized: bucket.length === 0 ? 0 : median(bucket.map((b) => b.realized)),
-      n: bucket.length,
-    });
-  }
-  // Rank-range coverage with the shipped variant: bootstrap the train book 200 times,
-  // rank the held-out peers by prediction, and ask whether each peer's realized
-  // cap-rank among the held-out set lands inside its bootstrap rank range.
+  // median realized cap/TVL, so the chart shows where the shipped model over- or
+  // under-prices. Pooled with multiplicity; n counts peer-split appearances. The
+  // pre-recalibration top decile is computed the same way from the unrecalibrated
+  // shipped predictions, so the correction's effect stays visible.
+  const decileCalibration = (points: { pred: number; realized: number }[]): CalibrationBucket[] => {
+    const sorted = [...points].sort((x, y) => x.pred - y.pred);
+    const buckets: CalibrationBucket[] = [];
+    for (let d = 0; d < 10; d++) {
+      const lo = Math.floor((d * sorted.length) / 10);
+      const hi = Math.floor(((d + 1) * sorted.length) / 10);
+      const bucket = sorted.slice(lo, hi);
+      buckets.push({
+        decile: d + 1,
+        pred: bucket.length === 0 ? 0 : median(bucket.map((b) => b.pred)),
+        realized: bucket.length === 0 ? 0 : median(bucket.map((b) => b.realized)),
+        n: bucket.length,
+      });
+    }
+    return buckets;
+  };
+  const calibration = decileCalibration(recalShipped ? pooledFinal : pooledShipped);
+  const preTop = decileCalibration(pooledShipped)[9]!;
+  const postTop = decileCalibration(pooledFinal)[9]!;
+  // Rank-range coverage with the shipped model: bootstrap the train book 200 times
+  // (refitting the recalibration on each resample when it shipped), rank the
+  // held-out peers by prediction, and ask whether each peer's realized cap-rank
+  // among the held-out set lands inside its bootstrap rank range.
   let covered = 0;
   let total = 0;
   for (let seed = 0; seed < splitsData.length; seed++) {
@@ -951,8 +1064,9 @@ export function runValidation(snapshot: Snapshot): Validation {
       const resample: SnapshotProtocol[] = [];
       for (let i = 0; i < train.length; i++) resample.push(train[Math.floor(rand() * train.length)]!);
       const book = buildBook(resample);
+      const recalB = recalShipped ? fitRecalibration(resample, snapshot.as_of, capShipped) : null;
       const scored = test
-        .map((p) => ({ slug: p.slug, raw: predictShipped(book, p, snapshot.as_of, capShipped) }))
+        .map((p) => ({ slug: p.slug, raw: predictFinal(book, p, snapshot.as_of, capShipped, recalB) }))
         .sort((x, y) => y.raw - x.raw || (x.slug < y.slug ? -1 : 1));
       scored.forEach((entry, i) => samples.get(entry.slug)!.push(i + 1));
     }
@@ -971,6 +1085,7 @@ export function runValidation(snapshot: Snapshot): Validation {
   const timeTest = dated.filter((p) => p.listed_at! > medianListed);
   const timeBook = buildBook(timeTrain);
   const timeCurve = fitSizeCurve(timeTrain);
+  const timeRecal = fitRecalibration(timeTrain, snapshot.as_of, capShipped);
   const timeActual = timeTest.map((p) => p.mcap_usd!);
   const timeSlugs = timeTest.map((p) => p.slug);
   const time = {
@@ -982,6 +1097,7 @@ export function runValidation(snapshot: Snapshot): Validation {
     median_listed: medianListed,
     dated: dated.length,
   };
+  const timeARecal = metricsFor(timeTest.map((p) => predictFinal(timeBook, p, snapshot.as_of, capShipped, timeRecal)), timeActual, timeSlugs);
   const population = snapshot.protocols
     .filter((p) => isLaunched(p) || (recordsNoToken(p) && p.tvl_usd > 0))
     .sort(bySlugAsc)
@@ -1029,6 +1145,13 @@ export function runValidation(snapshot: Snapshot): Validation {
       logerr_uncapped: aRaw.logerr,
       logerr_capped: aCap.logerr,
     },
+    recal: {
+      shipped: recalShipped,
+      a_recal: aRecal,
+      time_a_recal: timeARecal,
+      pre_top: { pred: preTop.pred, realized: preTop.realized },
+      post_top: { pred: postTop.pred, realized: postTop.realized },
+    },
     auc: meanOf(aucs),
     splits: 20,
     odds_seeds: 10,
@@ -1039,7 +1162,7 @@ export function runValidation(snapshot: Snapshot): Validation {
 // ---------------------------------------------------------------- board assembly
 
 /** Bootstrap rank and implied ranges: 200 seeded refits, range = sorted[5]..sorted[194]. */
-function bootstrapRanges(peers: SnapshotProtocol[], rows: SnapshotProtocol[], asOf: string, capShipped: boolean): Map<string, { rankLo: number; rankHi: number; impLo: number; impHi: number }> {
+function bootstrapRanges(peers: SnapshotProtocol[], rows: SnapshotProtocol[], asOf: string, capShipped: boolean, recalShipped: boolean): Map<string, { rankLo: number; rankHi: number; impLo: number; impHi: number }> {
   const rand = mulberry32(20261114);
   const rankSamples = new Map<string, number[]>();
   const impSamples = new Map<string, number[]>();
@@ -1055,9 +1178,13 @@ function bootstrapRanges(peers: SnapshotProtocol[], rows: SnapshotProtocol[], as
     const resample: SnapshotProtocol[] = [];
     for (let i = 0; i < peers.length; i++) resample.push(peers[Math.floor(rand() * peers.length)]!);
     const book = buildBook(resample);
+    const recalB = recalShipped ? fitRecalibration(resample, asOf, capShipped) : null;
     const scored = rows.map((p, i) => {
       const raw0 = baseFactors[i]! * multipleFor(book, p.category).multiple;
-      return { slug: p.slug, raw: capShipped ? Math.min(raw0, CAP_MULTIPLE * p.tvl_usd) : raw0 };
+      const shipped = capShipped ? Math.min(raw0, CAP_MULTIPLE * p.tvl_usd) : raw0;
+      if (recalB === null) return { slug: p.slug, raw: shipped };
+      const adjusted = shipped * recalFactorFor(recalB, shipped / p.tvl_usd).factor;
+      return { slug: p.slug, raw: capShipped ? Math.min(adjusted, CAP_MULTIPLE * p.tvl_usd) : adjusted };
     });
     const ordered = [...scored].sort((x, y) => y.raw - x.raw || (x.slug < y.slug ? -1 : 1));
     ordered.forEach((entry, i) => {
@@ -1103,11 +1230,17 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const eligible = snapshot.protocols.filter(isEligible);
   const validation = runValidation(snapshot);
   const capShipped = validation.cap.shipped;
+  const recalShipped = validation.recal.shipped;
   const book = buildBook(peers);
   const curve = fitSizeCurve(peers);
   const rates = launchRates(snapshot);
   const watchlist = new Set(snapshot.watchlist);
-  const ranges = bootstrapRanges(peers, eligible, snapshot.as_of, capShipped);
+  // The shipped recalibration factors are fitted on all launched peers (the
+  // validation splits fitted theirs on train halves only); the board reads them
+  // only when the ship rule passed, and the page prints them either way.
+  const recalFit = fitRecalibration(peers, snapshot.as_of, capShipped);
+  const recal = recalShipped ? recalFit : null;
+  const ranges = bootstrapRanges(peers, eligible, snapshot.as_of, capShipped, recalShipped);
 
   // Capital tiers read the ranked-TVL percentile: position among eligible by TVL.
   const tvlOrder = [...eligible].sort((x, y) => y.tvl_usd - x.tvl_usd || bySlugAsc(x, y));
@@ -1118,8 +1251,11 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     const info = multipleFor(book, p.category);
     const f = factorsFor(p, snapshot.as_of);
     const raw0 = p.tvl_usd * info.multiple * f.momentum * f.maturity * f.breadth;
-    const raw = capShipped ? Math.min(raw0, CAP_MULTIPLE * p.tvl_usd) : raw0;
-    return { p, info, f, raw };
+    const shipped = capShipped ? Math.min(raw0, CAP_MULTIPLE * p.tvl_usd) : raw0;
+    const rc = recal === null ? { factor: 1, decile: 0 } : recalFactorFor(recal, shipped / p.tvl_usd);
+    const adjusted = shipped * rc.factor;
+    const raw = capShipped ? Math.min(adjusted, CAP_MULTIPLE * p.tvl_usd) : adjusted;
+    return { p, info, f, raw, recalFactor: rc.factor, recalDecile: rc.decile };
   });
   scored.sort((x, y) => y.raw - x.raw || bySlugAsc(x.p, y.p));
 
@@ -1153,6 +1289,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       momentum: s.f.momentum,
       maturity: s.f.maturity,
       breadth: s.f.breadth,
+      recal_factor: s.recalFactor,
+      recal_decile: s.recalDecile,
       implied_value_usd: implied,
       confidence: s.info.confidence,
       conf_level: confLevel(s.info.catPeers, range.rankLo, range.rankHi),
@@ -1226,6 +1364,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     categories: [...new Set(board.map((r) => r.category ?? 'Uncategorised'))].sort(),
     chains: [...new Set(board.flatMap((r) => r.chains))].sort(),
     cap_shipped: capShipped,
+    recalibration: { shipped: recalShipped, factors: recalFit.factors, edges: recalFit.edges, n: recalFit.n },
     bootstrap_refits: 200,
     yardsticks: peers
       .map((p) => ({ slug: p.slug, name: p.name, category: p.category, chains: p.chains, tvl_usd: p.tvl_usd, mcap_usd: p.mcap_usd!, ratio: p.mcap_usd! / p.tvl_usd }))

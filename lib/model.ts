@@ -1,34 +1,49 @@
-// Token Radar V6 model: one frozen DefiLlama snapshot in, one ranked board out.
+// Token Radar V8 model: one frozen DefiLlama snapshot in, one ranked board out.
 //
-// V6 is a margin-widening iteration on V5. The pricing core (Model A shrunk peer
-// multiples, the 2.5xTVL cap test, Model B, launch rates, farm economics) is
-// unchanged. What V6 adds is a decile recalibration of Model A's predicted
-// multiple, tested cross-fitted on the held-out validation splits and shipped
-// only if it improves held-out log error without costing NDCG@10: V5's pooled
-// calibration showed the top predicted decile over-pricing (predicted x0.47 vs
-// realized x0.24), so each predicted-multiple decile gets a realized/predicted
-// factor shrunk toward 1, fitted on launched peers' leave-one-out predictions.
-// When the recalibration ships, implied values, ranks, bootstrap ranges (each
-// refit refits the recalibration on its resample) and farm EVs all read the
-// recalibrated prediction; when it does not, the board is V5's and the test is
-// printed in the validation block either way.
+// V8 rebuilds the ranking around fitted launch value x fitted launch odds, with
+// every model change gated by held-out tests computed in this file (20 seeded
+// 50/50 splits of the 128 launched peers plus one time split; a change ships
+// only if mean |log error| improves and NDCG@10 drops by at most 0.005 on the
+// random splits, with the time split printed either way):
 //
-//   Model A (ranking): implied = TVL x multiple x momentum x maturity x breadth
-//     multiple  = exp(shrunk weighted mean of peer log cap/TVL medians:
-//                 market median weight 5, family median weight 3,
-//                 category median weight min(category peers, 8))
-//     momentum  = 1 + 0.30 x tanh(change_7d / 25)
-//     maturity  = 0.82 + 0.33 x min(age_days / 1460, 1)
-//     breadth   = 1 + 0.04 x min(chains - 1, 5)
-//   Model B (cross-check): Huber fit of ln(mcap) on ln(TVL) plus shrunk category offsets.
-//   Uncertainty: 200 seeded bootstrap refits give 2.5-97.5% rank ranges + confidence.
-//   Launch rates: category launch shares shrunk toward the market base rate (k = 6).
-//   Farm economics: capital tier by ranked-TVL percentile, hold days by category x age,
-//     EV under both sqrt-share and strict pro-rata; verdicts read the sqrt-share net $/h.
+//   Value (if a token launches): a gated geometric blend of Model A and Model B.
+//     Model A base = TVL x multiple, multiple = exp(shrunk weighted mean of peer
+//       log cap/TVL medians: market weight 5, family weight 3, category weight
+//       min(category peers, 8)).
+//     Model B base = Huber size curve exp(a + b ln TVL) x exp(shrunk category offset).
+//     blend base = exp(wA ln A_base + (1 - wA) ln B_base), wA tested in {0.6, 0.7}
+//       against pure A and pure B; the best-log-error blend passing the NDCG gate
+//       ships, else pure A stays.
+//     value = blend base x momentum x maturity x breadth, capped at 2.5xTVL
+//       (cap gate as before). momentum = 1 + 0.30 tanh(change_7d / 25);
+//       maturity = 0.82 + 0.33 min(age_days / 1460, 1);
+//       breadth = 1 + 0.04 min(chains - 1, 5). Each factor is term-tested on
+//       both splits (with a shuffled-change placebo beside them): a term failing
+//       both splits is dropped, one helping a single split is shrunk to half
+//       strength; momentum is kept regardless (the brief names 7-day growth)
+//       with its measured effect printed.
+//   Launch odds: ridge logistic regression (IRLS, ridge 1.0) on the 470-protocol
+//     population (128 launched vs 342 recording no token with TVL > 0) over
+//     logit(shrunk category launch rate, k = 6), log1p(age years) and
+//     log10(TVL) - 6. Held-out AUC and Brier are reported over 10 seeded splits.
+//     The odds are cross-sectional: they say which tracked protocols record a
+//     token in this snapshot, never a launch hazard.
+//   Ranking: implied_value_usd = round(value x odds^gamma). gamma is tested in
+//     {0, 0.25, 0.5, 0.75, 1} on both splits; the shipped gamma has the best
+//     random-split NDCG@10 among those whose time-split NDCG@10 drops by at
+//     most 0.005 against gamma = 0. The board ranks by implied (expected value).
+//   Decile recalibration of Model A is re-tested cross-fitted and stays NOT
+//     shipped (the V6 verdict stands); the A vs A-recal test is printed.
+//   Uncertainty: 200 seeded bootstrap refits (book + curve + odds refit each
+//     time) give 2.5-97.5% rank and implied ranges under the EV ranking.
+//   Farm economics: EV = odds x value_if_launches x 0.05 x share under both
+//     sqrt-share and strict pro-rata; net = EV - gas - capital drag (5% APR
+//     over the hold, stated); verdicts read the sqrt-share net $/h.
 //
-// Every number the dashboard prints is computed here from the snapshot, including the
-// held-out validation (runValidation), so the page and the board cannot drift apart.
-// No protocol name is special-cased in pricing: categories and families are the only tables.
+// Every number the dashboard prints is computed here from the snapshot, including
+// the held-out validation (runValidation), so the page and the board cannot drift
+// apart. No protocol name is special-cased in pricing: categories and families
+// are the only tables.
 
 export interface SnapshotProtocol {
   slug: string;
@@ -75,6 +90,8 @@ export interface BoardRow {
   breadth: number;
   recal_factor: number;
   recal_decile: number;
+  value_usd: number;
+  odds: number;
   implied_value_usd: number;
   confidence: string;
   conf_level: string;
@@ -98,6 +115,7 @@ export interface BoardRow {
   secondary_chain: string | null;
   farm_cost: number;
   farm_hours: number;
+  capital_drag: number;
   ev: number;
   ev_strict: number;
   net_per_hour: number;
@@ -125,14 +143,46 @@ export interface CalibrationBucket {
   n: number;
 }
 
+export interface GammaRow {
+  gamma: number;
+  random: MetricSet;
+  time: MetricSet;
+}
+
+export interface TermRow {
+  term: string;
+  d_ndcg_random: number;
+  d_ndcg_time: number;
+  d_logerr_random: number;
+  d_logerr_time: number;
+  verdict: string;
+}
+
 export interface Validation {
   a: MetricSet;
   b: MetricSet;
   c: MetricSet;
-  time: { a: MetricSet; b: MetricSet; c: MetricSet; train: number; test: number; median_listed: string; dated: number };
+  blend06: MetricSet;
+  blend07: MetricSet;
+  value: MetricSet;
+  time: {
+    a: MetricSet;
+    b: MetricSet;
+    c: MetricSet;
+    blend06: MetricSet;
+    blend07: MetricSet;
+    value: MetricSet;
+    train: number;
+    test: number;
+    median_listed: string;
+    dated: number;
+  };
   calibration: CalibrationBucket[];
   coverage_pct: number;
   cap: { shipped: boolean; ndcg_uncapped: number; ndcg_capped: number; logerr_uncapped: number; logerr_capped: number };
+  blend: { shipped_w: number | null; rule: string };
+  gamma: { rows: GammaRow[]; shipped: number };
+  terms: TermRow[];
   recal: {
     shipped: boolean;
     a_recal: MetricSet;
@@ -140,6 +190,7 @@ export interface Validation {
     pre_top: { pred: number; realized: number };
     post_top: { pred: number; realized: number };
   };
+  odds: { auc: number; brier: number; coef: { intercept: number; cat: number; age: number; size: number }; n: number; positives: number; splits: number };
   auc: number;
   splits: number;
   odds_seeds: number;
@@ -154,6 +205,16 @@ export interface Yardstick {
   tvl_usd: number;
   mcap_usd: number;
   ratio: number;
+  listed_at: string | null;
+  held_out: boolean;
+}
+
+export interface PopulationRow {
+  slug: string;
+  category: string | null;
+  tvl_usd: number;
+  age_days: number | null;
+  label: number;
 }
 
 export interface SetAsideGroup {
@@ -186,8 +247,19 @@ export interface RadarData {
   categories: string[];
   chains: string[];
   cap_shipped: boolean;
+  model: {
+    w_a: number;
+    blend_shipped: boolean;
+    gamma: number;
+    momentum_weight: number;
+    maturity_scale: number;
+    breadth_scale: number;
+    offset_scale: number;
+    odds_coef: { intercept: number; cat: number; age: number; size: number };
+  };
   recalibration: { shipped: boolean; factors: number[]; edges: number[]; n: number };
   bootstrap_refits: number;
+  population: PopulationRow[];
   yardsticks: Yardstick[];
   set_aside: { excluded: SetAsideGroup; token_no_cap: SetAsideGroup; no_tvl: SetAsideGroup };
   rows: BoardRow[];
@@ -642,6 +714,175 @@ export function predictB(curve: SizeCurve, p: SnapshotProtocol): number {
   return Math.exp(curve.a + curve.b * Math.log(p.tvl_usd) + offset);
 }
 
+// ---------------------------------------------------------------- shipped value: gated blend
+
+/** Term scales chosen by the term ledger: 1 = kept at full strength, 0.5 = shrunk, 0 = dropped. */
+export interface TermScales {
+  momentumWeight: number;
+  maturityScale: number;
+  breadthScale: number;
+  offsetScale: number;
+}
+
+export const FULL_TERMS: TermScales = { momentumWeight: 0.3, maturityScale: 1, breadthScale: 1, offsetScale: 1 };
+
+/** Row factors under term scales: momentum re-weighted, maturity and breadth shrunk toward 1. */
+export function scaledFactors(p: SnapshotProtocol, asOf: string, terms: TermScales, changeOverride?: number | null): Factors {
+  const change = changeOverride === undefined ? p.change_7d : changeOverride;
+  const momentum = change === null ? 1 : 1 + terms.momentumWeight * Math.tanh(change / 25);
+  const age = ageDays(asOf, p.listed_at);
+  const maturityRaw = age === null ? 1 : 0.82 + 0.33 * Math.min(age / 1460, 1);
+  const breadthRaw = 1 + 0.04 * Math.min(Math.max(p.chains.length - 1, 0), 5);
+  return {
+    momentum,
+    maturity: 1 + (maturityRaw - 1) * terms.maturityScale,
+    breadth: 1 + (breadthRaw - 1) * terms.breadthScale,
+    age,
+  };
+}
+
+/**
+ * The shipped launch value: geometric blend of the multiples base (TVL x multiple)
+ * and the size-curve base (curve x exp(offsetScale x category offset)) at weight
+ * wA, times the scaled row factors, capped at 2.5xTVL when the cap shipped.
+ * wA = 1 is pure Model A; wA = 0 is the curve base with row factors.
+ */
+export function predictValue(
+  book: MultipleBook,
+  curve: SizeCurve,
+  p: SnapshotProtocol,
+  asOf: string,
+  wA: number,
+  capShipped: boolean,
+  terms: TermScales,
+  changeOverride?: number | null,
+): number {
+  const aBase = p.tvl_usd * multipleFor(book, p.category).multiple;
+  const offset = p.category !== null ? (curve.offsets[p.category] ?? 0) : 0;
+  const bBase = Math.exp(curve.a + curve.b * Math.log(p.tvl_usd) + terms.offsetScale * offset);
+  const base = wA >= 1 ? aBase : wA <= 0 ? bBase : Math.exp(wA * Math.log(aBase) + (1 - wA) * Math.log(bBase));
+  const f = scaledFactors(p, asOf, terms, changeOverride);
+  const raw = base * f.momentum * f.maturity * f.breadth;
+  return capShipped ? Math.min(raw, CAP_MULTIPLE * p.tvl_usd) : raw;
+}
+
+// ---------------------------------------------------------------- fitted launch odds
+
+/** The odds population: launched peers (label 1) vs protocols recording no token with TVL > 0 (label 0). */
+export function oddsPopulation(snapshot: Snapshot): { p: SnapshotProtocol; label: number }[] {
+  return snapshot.protocols
+    .filter((p) => isLaunched(p) || (recordsNoToken(p) && p.tvl_usd > 0))
+    .sort(bySlugAsc)
+    .map((p) => ({ p, label: isLaunched(p) ? 1 : 0 }));
+}
+
+export interface OddsModel {
+  intercept: number;
+  bCat: number;
+  bAge: number;
+  bSize: number;
+  rates: Map<string, number>;
+  base: number;
+}
+
+/** Shrunk category launch rates over a labelled training set (k = 6 toward the training base rate). */
+function trainRates(train: { p: SnapshotProtocol; label: number }[]): { rates: Map<string, number>; base: number } {
+  const perCat = new Map<string, { l: number; n: number }>();
+  let totalL = 0;
+  for (const { p, label } of train) {
+    if (label === 1) totalL++;
+    if (p.category === null) continue;
+    const entry = perCat.get(p.category) ?? { l: 0, n: 0 };
+    entry.n++;
+    if (label === 1) entry.l++;
+    perCat.set(p.category, entry);
+  }
+  const base = train.length === 0 ? 0.5 : totalL / train.length;
+  const rates = new Map<string, number>();
+  for (const [cat, e] of perCat) rates.set(cat, (e.l + 6 * base) / (e.n + 6));
+  return { rates, base };
+}
+
+/** Odds features: logit(shrunk category launch rate), log1p(age years), log10(TVL) - 6. */
+function oddsFeatures(model: { rates: Map<string, number>; base: number }, p: SnapshotProtocol, asOf: string): [number, number, number] {
+  const rate = p.category !== null ? (model.rates.get(p.category) ?? model.base) : model.base;
+  const clipped = Math.min(0.999, Math.max(0.001, rate));
+  const ageYears = (ageDays(asOf, p.listed_at) ?? 0) / 365.25;
+  return [Math.log(clipped / (1 - clipped)), Math.log1p(ageYears), Math.log10(p.tvl_usd) - 6];
+}
+
+const sigmoid = (x: number): number => 1 / (1 + Math.exp(-x));
+
+/** Solve a small dense linear system by Gaussian elimination with partial pivoting. */
+function solveLinear(matrix: number[][], rhs: number[]): number[] {
+  const n = rhs.length;
+  const a = matrix.map((row, i) => [...row, rhs[i]!]);
+  for (let col = 0; col < n; col++) {
+    let pivot = col;
+    for (let r = col + 1; r < n; r++) if (Math.abs(a[r]![col]!) > Math.abs(a[pivot]![col]!)) pivot = r;
+    const tmp = a[col]!;
+    a[col] = a[pivot]!;
+    a[pivot] = tmp;
+    const d = a[col]![col]!;
+    if (d === 0) continue;
+    for (let r = 0; r < n; r++) {
+      if (r === col) continue;
+      const factor = a[r]![col]! / d;
+      for (let c = col; c <= n; c++) a[r]![c]! -= factor * a[col]![c]!;
+    }
+  }
+  return a.map((row, i) => (row[i] === 0 ? 0 : row[n]! / row[i]!));
+}
+
+/**
+ * Ridge logistic regression by IRLS (Newton steps on the penalised likelihood,
+ * ridge 1.0 on the three slopes, intercept unpenalised; 50 iterations or until
+ * the step is under 1e-9). Features come from oddsFeatures with rates refit on
+ * the training set, so held-out scoring never reads test labels.
+ */
+export function fitOdds(train: { p: SnapshotProtocol; label: number }[], asOf: string): OddsModel {
+  const { rates, base } = trainRates(train);
+  const xs = train.map(({ p }) => oddsFeatures({ rates, base }, p, asOf));
+  const ys = train.map(({ label }) => label);
+  let beta = [0, 0, 0, 0];
+  for (let iter = 0; iter < 50; iter++) {
+    const grad = [0, 0, 0, 0];
+    const hess: number[][] = [
+      [0, 0, 0, 0],
+      [0, 0, 0, 0],
+      [0, 0, 0, 0],
+      [0, 0, 0, 0],
+    ];
+    for (let i = 0; i < xs.length; i++) {
+      const x = [1, xs[i]![0], xs[i]![1], xs[i]![2]];
+      const mu = sigmoid(beta[0]! + beta[1]! * x[1]! + beta[2]! * x[2]! + beta[3]! * x[3]!);
+      const w = Math.max(mu * (1 - mu), 1e-9);
+      for (let r = 0; r < 4; r++) {
+        grad[r]! += x[r]! * (ys[i]! - mu);
+        for (let c = 0; c < 4; c++) hess[r]![c]! += w * x[r]! * x[c]!;
+      }
+    }
+    for (let r = 1; r < 4; r++) {
+      grad[r]! -= 1.0 * beta[r]!;
+      hess[r]![r]! += 1.0;
+    }
+    const step = solveLinear(hess, grad);
+    let maxStep = 0;
+    for (let r = 0; r < 4; r++) {
+      beta[r]! += step[r]!;
+      maxStep = Math.max(maxStep, Math.abs(step[r]!));
+    }
+    if (maxStep < 1e-9) break;
+  }
+  return { intercept: beta[0]!, bCat: beta[1]!, bAge: beta[2]!, bSize: beta[3]!, rates, base };
+}
+
+/** Fitted launch odds for one protocol under a fitted odds model. */
+export function oddsFor(model: OddsModel, p: SnapshotProtocol, asOf: string): number {
+  const [cat, age, size] = oddsFeatures(model, p, asOf);
+  return sigmoid(model.intercept + model.bCat * cat + model.bAge * age + model.bSize * size);
+}
+
 // ---------------------------------------------------------------- launch rates
 
 /** Shrunk category launch rates: (L + 6 x base) / (L + P + 6), base = market L/(L+P). */
@@ -952,36 +1193,45 @@ function meanMetrics(all: MetricSet[]): MetricSet {
 }
 
 /**
- * Held-out validation of the shipped models on the launched peers.
- * Value check: 20 seeded 50/50 splits; Model A and Model B are refit on the train
- * half only, Model C is TVL alone. Model A is scored both raw and capped at 2.5x
- * TVL; the cap ships only if NDCG@10 drops by at most 0.005 and mean |log error|
- * does not worsen, and the shipped A metrics are the winning variant's.
- * Decile recalibration: on each split, decile factors are fitted on the train
- * peers' leave-one-out predicted multiples and applied to the test predictions
- * (A-recal). The recalibration ships only if A-recal's mean |log error| improves
- * on the shipped A's and its NDCG@10 drops by at most 0.005, both on the random
- * splits; the time split reports A-recal beside A either way.
- * Rank-range coverage: on the same splits, 200 bootstrap refits of the train book
- * (each refit refitting the recalibration on its resample when it shipped) rank
- * the held-out peers; coverage is the fraction whose realized cap-rank among the
- * held-out peers falls inside the 2.5-97.5% bootstrap rank range.
- * Calibration: the splits' held-out peers pooled, deciled by the shipped model's
- * predicted multiple (recalibrated when shipped); each decile reports median
- * predicted vs median realized cap/TVL. The pre-recalibration top decile is kept
- * beside the shipped one so the correction stays auditable.
- * Time split: peers with a listed_at date split at the median date (train on or
- * before it, test after); A/B/C and A-recal scored once on the later cohort.
- * Odds check: 10 seeded splits of launched vs records-no-token protocols; the score
- * is logit(shrunk category launch rate from the train half) + 0.35 log1p(age years)
- * + 0.25 (log10 TVL - 6), scored by AUC on the held-out half.
+ * Held-out validation and every ship gate, computed on the launched peers.
+ * Gate protocol: 20 seeded 50/50 splits plus one time split (train listed_at on
+ * or before the median date, test after). A change ships only if mean |log
+ * error| improves and NDCG@10 drops by at most 0.005 on the random splits; the
+ * time split is printed either way.
+ * Cap: Model A raw vs capped at 2.5xTVL (ships under the gate rule above).
+ * Blend: value candidates wA in {0.6, 0.7} (geometric blend of the multiples
+ * base and the curve base, row factors applied once) beside pure A, pure B and
+ * TVL-only; the best-log-error blend passing the NDCG gate ships, else A stays.
+ * Term ledger: each shipped-value term (momentum, maturity, breadth, category
+ * offsets) is ablated on both splits beside a placebo (shuffled change_7d);
+ * a term failing both splits beyond noise (NDCG gain <= 0.002 and log-error
+ * gain <= 0.01 on each) is dropped, one helping a single split is shrunk to
+ * half strength, one helping both is kept. Momentum is kept regardless (the
+ * brief names 7-day growth) with its measured effect printed.
+ * Gamma ledger: implied = value x odds^gamma for gamma in {0, .25, .5, .75, 1},
+ * odds refit per split (train peers as positives, all no-token records as
+ * negatives); the shipped gamma has the best random-split NDCG@10 among those
+ * whose time-split NDCG@10 drops by at most 0.005 against gamma = 0.
+ * Decile recalibration of Model A is re-tested cross-fitted (A vs A-recal) and
+ * stays NOT shipped: the V6 verdict stands, the test is printed.
+ * Odds check: 10 seeded splits of the 470-protocol population; the ridge
+ * logistic model is refit on the train half and scored by AUC and Brier on the
+ * held-out half.
+ * Rank-range coverage: on the peer splits, 200 bootstrap refits (book + curve +
+ * odds) rank the held-out peers by implied value; coverage is the fraction
+ * whose realized cap-rank falls inside the 2.5-97.5% bootstrap rank range.
+ * Calibration: held-out peers pooled over the splits, deciled by the shipped
+ * value model's predicted multiple; median predicted vs median realized cap/TVL.
  */
 export function runValidation(snapshot: Snapshot): Validation {
   const peers = snapshot.protocols.filter(isLaunched).sort(bySlugAsc);
+  const negatives = snapshot.protocols.filter((p) => recordsNoToken(p) && p.tvl_usd > 0).sort(bySlugAsc);
   const aRawAll: MetricSet[] = [];
   const aCapAll: MetricSet[] = [];
   const bAll: MetricSet[] = [];
   const cAll: MetricSet[] = [];
+  const blend06All: MetricSet[] = [];
+  const blend07All: MetricSet[] = [];
   const splitsData: { train: SnapshotProtocol[]; test: SnapshotProtocol[] }[] = [];
   for (let seed = 0; seed < 20; seed++) {
     const rand = mulberry32(20261114 + seed);
@@ -994,42 +1244,153 @@ export function runValidation(snapshot: Snapshot): Validation {
     const curve = fitSizeCurve(train);
     const actual = test.map((p) => p.mcap_usd!);
     const slugs = test.map((p) => p.slug);
-    const rawPred = test.map((p) => predictA(book, p, snapshot.as_of));
-    aRawAll.push(metricsFor(rawPred, actual, slugs));
+    aRawAll.push(metricsFor(test.map((p) => predictA(book, p, snapshot.as_of)), actual, slugs));
     aCapAll.push(metricsFor(test.map((p) => predictShipped(book, p, snapshot.as_of, true)), actual, slugs));
     bAll.push(metricsFor(test.map((p) => predictB(curve, p)), actual, slugs));
     cAll.push(metricsFor(test.map((p) => p.tvl_usd), actual, slugs));
+    blend06All.push(metricsFor(test.map((p) => predictValue(book, curve, p, snapshot.as_of, 0.6, true, FULL_TERMS)), actual, slugs));
+    blend07All.push(metricsFor(test.map((p) => predictValue(book, curve, p, snapshot.as_of, 0.7, true, FULL_TERMS)), actual, slugs));
   }
   const aRaw = meanMetrics(aRawAll);
   const aCap = meanMetrics(aCapAll);
   const capShipped = aRaw.ndcg - aCap.ndcg <= 0.005 && aCap.logerr <= aRaw.logerr;
   const aShipped = capShipped ? aCap : aRaw;
-  // Decile recalibration, cross-fitted: on each split the factors are fitted on
-  // the train peers' leave-one-out predicted multiples and applied to the test
-  // predictions. The ship rule reads the random splits only: log error must
-  // improve on the shipped A and NDCG@10 must not drop by more than 0.005.
+  const blend06 = meanMetrics(blend06All);
+  const blend07 = meanMetrics(blend07All);
+  const blendPasses = (m: MetricSet): boolean => m.logerr < aShipped.logerr && aShipped.ndcg - m.ndcg <= 0.005;
+  const blendCandidates = [
+    { w: 0.6, m: blend06 },
+    { w: 0.7, m: blend07 },
+  ].filter((c) => blendPasses(c.m));
+  const shippedW: number | null =
+    blendCandidates.length === 0 ? null : blendCandidates.sort((x, y) => x.m.logerr - y.m.logerr)[0]!.w;
+  const valueW = shippedW ?? 1;
+  // Time split structures, shared by the term ledger, the gamma ledger and the
+  // printed time-split table: train on peers listed on or before the median
+  // listed_at, test on the later cohort.
+  const dated = peers.filter((p) => p.listed_at !== null).sort((x, y) => (x.listed_at! < y.listed_at! ? -1 : x.listed_at! > y.listed_at! ? 1 : bySlugAsc(x, y)));
+  const medianListed = dated.length === 0 ? snapshot.as_of : dated[Math.floor(dated.length / 2)]!.listed_at!;
+  const timeTrain = dated.filter((p) => p.listed_at! <= medianListed);
+  const timeTest = dated.filter((p) => p.listed_at! > medianListed);
+  const timeBook = buildBook(timeTrain);
+  const timeCurve = fitSizeCurve(timeTrain);
+  const timeActual = timeTest.map((p) => p.mcap_usd!);
+  const timeSlugs = timeTest.map((p) => p.slug);
+  const valueMetrics = (book: MultipleBook, curve: SizeCurve, test: SnapshotProtocol[], terms: TermScales, changes?: (number | null)[]): MetricSet =>
+    metricsFor(
+      test.map((p, i) => predictValue(book, curve, p, snapshot.as_of, valueW, capShipped, terms, changes === undefined ? undefined : changes[i]!)),
+      test.map((p) => p.mcap_usd!),
+      test.map((p) => p.slug),
+    );
+  // Term ledger: ablate each shipped-value term on both splits. Deltas read
+  // full minus ablated for NDCG (positive helps) and ablated minus full for
+  // log error (positive helps). The placebo shuffles change_7d across the test
+  // peers (seeded) before the momentum factor reads it.
+  const fullRandom = meanMetrics(splitsData.map(({ train, test }) => valueMetrics(buildBook(train), fitSizeCurve(train), test, FULL_TERMS)));
+  const fullTime = valueMetrics(timeBook, timeCurve, timeTest, FULL_TERMS);
+  const ablate = (terms: TermScales): { random: MetricSet; time: MetricSet } => ({
+    random: meanMetrics(splitsData.map(({ train, test }) => valueMetrics(buildBook(train), fitSizeCurve(train), test, terms))),
+    time: valueMetrics(timeBook, timeCurve, timeTest, terms),
+  });
+  const placeboChanges = (test: SnapshotProtocol[], seed: number): (number | null)[] => {
+    const rand = mulberry32(20261114 + 900 + seed);
+    return shuffled(test.map((p) => p.change_7d), rand);
+  };
+  const placeboRandom = meanMetrics(
+    splitsData.map(({ train, test }, seed) => valueMetrics(buildBook(train), fitSizeCurve(train), test, FULL_TERMS, placeboChanges(test, seed))),
+  );
+  const placeboTime = valueMetrics(timeBook, timeCurve, timeTest, FULL_TERMS, placeboChanges(timeTest, 99));
+  const termVerdict = (dNdcgR: number, dLogR: number, dNdcgT: number, dLogT: number): { verdict: string; scale: number } => {
+    const helpsR = dNdcgR > 0.002 || dLogR > 0.01;
+    const helpsT = dNdcgT > 0.002 || dLogT > 0.01;
+    if (helpsR && helpsT) return { verdict: 'kept', scale: 1 };
+    if (helpsR || helpsT) return { verdict: 'shrunk (half strength)', scale: 0.5 };
+    return { verdict: 'dropped', scale: 0 };
+  };
+  const termRow = (term: string, ablated: { random: MetricSet; time: MetricSet }): TermRow & { scale: number } => {
+    const dNdcgR = fullRandom.ndcg - ablated.random.ndcg;
+    const dLogR = ablated.random.logerr - fullRandom.logerr;
+    const dNdcgT = fullTime.ndcg - ablated.time.ndcg;
+    const dLogT = ablated.time.logerr - fullTime.logerr;
+    const v = termVerdict(dNdcgR, dLogR, dNdcgT, dLogT);
+    return { term, d_ndcg_random: dNdcgR, d_ndcg_time: dNdcgT, d_logerr_random: dLogR, d_logerr_time: dLogT, verdict: v.verdict, scale: v.scale };
+  };
+  const momentumRow = termRow('momentum (0.30 tanh)', ablate({ ...FULL_TERMS, momentumWeight: 0 }));
+  momentumRow.verdict = 'kept (brief names 7-day growth)';
+  const maturityRow = termRow('maturity (time, no token)', ablate({ ...FULL_TERMS, maturityScale: 0 }));
+  const breadthRow = termRow('breadth (chains)', ablate({ ...FULL_TERMS, breadthScale: 0 }));
+  const offsetsRow = termRow('category offsets (curve)', ablate({ ...FULL_TERMS, offsetScale: 0 }));
+  if (shippedW === null) offsetsRow.verdict = 'not in shipped model (pure A)';
+  const placeboRow: TermRow & { scale: number } = {
+    term: 'placebo: shuffled change_7d',
+    d_ndcg_random: fullRandom.ndcg - placeboRandom.ndcg,
+    d_ndcg_time: fullTime.ndcg - placeboTime.ndcg,
+    d_logerr_random: placeboRandom.logerr - fullRandom.logerr,
+    d_logerr_time: placeboTime.logerr - fullTime.logerr,
+    verdict: 'placebo (must not help)',
+    scale: 0,
+  };
+  const shippedTerms: TermScales = {
+    momentumWeight: 0.3,
+    maturityScale: maturityRow.scale,
+    breadthScale: breadthRow.scale,
+    offsetScale: shippedW === null ? 1 : offsetsRow.scale,
+  };
+  const valueRandom = meanMetrics(splitsData.map(({ train, test }) => valueMetrics(buildBook(train), fitSizeCurve(train), test, shippedTerms)));
+  const valueTime = valueMetrics(timeBook, timeCurve, timeTest, shippedTerms);
+  // Gamma ledger: rank held-out peers by value x odds^gamma. Odds are refit per
+  // split on the train peers (positives) plus every no-token record (negatives),
+  // so no test peer's label reaches its own odds.
+  const gammas = [0, 0.25, 0.5, 0.75, 1];
+  const gammaPred = (book: MultipleBook, curve: SizeCurve, odds: OddsModel, test: SnapshotProtocol[], gamma: number): number[] =>
+    test.map((p) => predictValue(book, curve, p, snapshot.as_of, valueW, capShipped, shippedTerms) * Math.pow(oddsFor(odds, p, snapshot.as_of), gamma));
+  const gammaRows: GammaRow[] = gammas.map((gamma) => {
+    const random = meanMetrics(
+      splitsData.map(({ train, test }) => {
+        const odds = fitOdds([...train.map((p) => ({ p, label: 1 })), ...negatives.map((p) => ({ p, label: 0 }))], snapshot.as_of);
+        return metricsFor(gammaPred(buildBook(train), fitSizeCurve(train), odds, test, gamma), test.map((p) => p.mcap_usd!), test.map((p) => p.slug));
+      }),
+    );
+    const timeOdds = fitOdds([...timeTrain.map((p) => ({ p, label: 1 })), ...negatives.map((p) => ({ p, label: 0 }))], snapshot.as_of);
+    const time = metricsFor(gammaPred(timeBook, timeCurve, timeOdds, timeTest, gamma), timeActual, timeSlugs);
+    return { gamma, random, time };
+  });
+  const gammaBase = gammaRows[0]!;
+  const shippedGamma = gammaRows
+    .filter((r) => gammaBase.time.ndcg - r.time.ndcg <= 0.005)
+    .sort((x, y) => y.random.ndcg - x.random.ndcg || x.gamma - y.gamma)[0]!.gamma;
+  const gammaShippedRow = gammaRows.find((r) => r.gamma === shippedGamma)!;
+  const oddsTermRow: TermRow = {
+    term: `launch odds (gamma ${shippedGamma})`,
+    d_ndcg_random: gammaShippedRow.random.ndcg - gammaBase.random.ndcg,
+    d_ndcg_time: gammaShippedRow.time.ndcg - gammaBase.time.ndcg,
+    d_logerr_random: gammaBase.random.logerr - gammaShippedRow.random.logerr,
+    d_logerr_time: gammaBase.time.logerr - gammaShippedRow.time.logerr,
+    verdict: shippedGamma === 0 ? 'dropped (gamma 0 won)' : 'kept (damped)',
+  };
+  const terms: TermRow[] = [momentumRow, maturityRow, breadthRow, offsetsRow, oddsTermRow, placeboRow].map(({ scale: _scale, ...row }) => row);
+  // Decile recalibration of Model A, cross-fitted as in V6 and NOT shipped: the
+  // V6 verdict stands. The A vs A-recal test is computed and printed either way.
   const aRecalAll: MetricSet[] = [];
   const pooledShipped: { pred: number; realized: number }[] = [];
   const pooledFinal: { pred: number; realized: number }[] = [];
+  const pooledValue: { pred: number; realized: number }[] = [];
   for (const { train, test } of splitsData) {
     const book = buildBook(train);
+    const curve = fitSizeCurve(train);
     const recal = fitRecalibration(train, snapshot.as_of, capShipped);
     const finalPred = test.map((p) => predictFinal(book, p, snapshot.as_of, capShipped, recal));
     aRecalAll.push(metricsFor(finalPred, test.map((p) => p.mcap_usd!), test.map((p) => p.slug)));
     test.forEach((p, i) => {
       pooledShipped.push({ pred: predictShipped(book, p, snapshot.as_of, capShipped) / p.tvl_usd, realized: p.mcap_usd! / p.tvl_usd });
       pooledFinal.push({ pred: finalPred[i]! / p.tvl_usd, realized: p.mcap_usd! / p.tvl_usd });
+      pooledValue.push({ pred: predictValue(book, curve, p, snapshot.as_of, valueW, capShipped, shippedTerms) / p.tvl_usd, realized: p.mcap_usd! / p.tvl_usd });
     });
   }
   const aRecal = meanMetrics(aRecalAll);
-  const recalShipped = aRecal.logerr < aShipped.logerr && aShipped.ndcg - aRecal.ndcg <= 0.005;
-  // Calibration: pool every split's held-out peers (each peer appears in about half
-  // the splits), order by the shipped model's predicted multiple, and take ten
-  // equal buckets. Each bucket reports its median predicted multiple against the
-  // median realized cap/TVL, so the chart shows where the shipped model over- or
-  // under-prices. Pooled with multiplicity; n counts peer-split appearances. The
-  // pre-recalibration top decile is computed the same way from the unrecalibrated
-  // shipped predictions, so the correction's effect stays visible.
+  const recalShipped = false;
+  // Calibration of the shipped value model: held-out peers pooled over the
+  // splits, deciled by predicted multiple; median predicted vs median realized.
   const decileCalibration = (points: { pred: number; realized: number }[]): CalibrationBucket[] => {
     const sorted = [...points].sort((x, y) => x.pred - y.pred);
     const buckets: CalibrationBucket[] = [];
@@ -1046,13 +1407,13 @@ export function runValidation(snapshot: Snapshot): Validation {
     }
     return buckets;
   };
-  const calibration = decileCalibration(recalShipped ? pooledFinal : pooledShipped);
+  const calibration = decileCalibration(pooledValue);
   const preTop = decileCalibration(pooledShipped)[9]!;
   const postTop = decileCalibration(pooledFinal)[9]!;
-  // Rank-range coverage with the shipped model: bootstrap the train book 200 times
-  // (refitting the recalibration on each resample when it shipped), rank the
-  // held-out peers by prediction, and ask whether each peer's realized cap-rank
-  // among the held-out set lands inside its bootstrap rank range.
+  // Rank-range coverage with the shipped EV ranking: bootstrap the train peers
+  // 200 times (book + curve + odds refit on each resample; odds negatives stay
+  // the full no-token set), rank the held-out peers by implied value, and ask
+  // whether each peer's realized cap-rank lands inside its bootstrap range.
   let covered = 0;
   let total = 0;
   for (let seed = 0; seed < splitsData.length; seed++) {
@@ -1064,9 +1425,10 @@ export function runValidation(snapshot: Snapshot): Validation {
       const resample: SnapshotProtocol[] = [];
       for (let i = 0; i < train.length; i++) resample.push(train[Math.floor(rand() * train.length)]!);
       const book = buildBook(resample);
-      const recalB = recalShipped ? fitRecalibration(resample, snapshot.as_of, capShipped) : null;
+      const curve = fitSizeCurve(resample);
+      const odds = fitOdds([...resample.map((p) => ({ p, label: 1 })), ...negatives.map((p) => ({ p, label: 0 }))], snapshot.as_of);
       const scored = test
-        .map((p) => ({ slug: p.slug, raw: predictFinal(book, p, snapshot.as_of, capShipped, recalB) }))
+        .map((p) => ({ slug: p.slug, raw: predictValue(book, curve, p, snapshot.as_of, valueW, capShipped, shippedTerms) * Math.pow(oddsFor(odds, p, snapshot.as_of), shippedGamma) }))
         .sort((x, y) => y.raw - x.raw || (x.slug < y.slug ? -1 : 1));
       scored.forEach((entry, i) => samples.get(entry.slug)!.push(i + 1));
     }
@@ -1078,63 +1440,44 @@ export function runValidation(snapshot: Snapshot): Validation {
     });
   }
   const coveragePct = total === 0 ? 0 : (covered / total) * 100;
-  // Time split: train on peers listed on or before the median listed_at, test after.
-  const dated = peers.filter((p) => p.listed_at !== null).sort((x, y) => (x.listed_at! < y.listed_at! ? -1 : x.listed_at! > y.listed_at! ? 1 : bySlugAsc(x, y)));
-  const medianListed = dated.length === 0 ? snapshot.as_of : dated[Math.floor(dated.length / 2)]!.listed_at!;
-  const timeTrain = dated.filter((p) => p.listed_at! <= medianListed);
-  const timeTest = dated.filter((p) => p.listed_at! > medianListed);
-  const timeBook = buildBook(timeTrain);
-  const timeCurve = fitSizeCurve(timeTrain);
   const timeRecal = fitRecalibration(timeTrain, snapshot.as_of, capShipped);
-  const timeActual = timeTest.map((p) => p.mcap_usd!);
-  const timeSlugs = timeTest.map((p) => p.slug);
   const time = {
     a: metricsFor(timeTest.map((p) => predictShipped(timeBook, p, snapshot.as_of, capShipped)), timeActual, timeSlugs),
     b: metricsFor(timeTest.map((p) => predictB(timeCurve, p)), timeActual, timeSlugs),
     c: metricsFor(timeTest.map((p) => p.tvl_usd), timeActual, timeSlugs),
+    blend06: metricsFor(timeTest.map((p) => predictValue(timeBook, timeCurve, p, snapshot.as_of, 0.6, capShipped, FULL_TERMS)), timeActual, timeSlugs),
+    blend07: metricsFor(timeTest.map((p) => predictValue(timeBook, timeCurve, p, snapshot.as_of, 0.7, capShipped, FULL_TERMS)), timeActual, timeSlugs),
+    value: valueTime,
     train: timeTrain.length,
     test: timeTest.length,
     median_listed: medianListed,
     dated: dated.length,
   };
   const timeARecal = metricsFor(timeTest.map((p) => predictFinal(timeBook, p, snapshot.as_of, capShipped, timeRecal)), timeActual, timeSlugs);
-  const population = snapshot.protocols
-    .filter((p) => isLaunched(p) || (recordsNoToken(p) && p.tvl_usd > 0))
-    .sort(bySlugAsc)
-    .map((p) => ({ p, label: isLaunched(p) ? 1 : 0 }));
+  // Odds check: 10 seeded splits of the population; refit the logistic model on
+  // the train half, score AUC and Brier on the held-out half.
+  const population = oddsPopulation(snapshot);
   const aucs: number[] = [];
+  const briers: number[] = [];
   for (let seed = 0; seed < 10; seed++) {
     const rand = mulberry32(20261214 + seed);
     const mixed = shuffled(population, rand);
     const half = Math.floor(mixed.length / 2);
     const train = mixed.slice(0, half);
     const test = mixed.slice(half);
-    const perCat = new Map<string, { l: number; p: number }>();
-    let totalL = 0;
-    let totalP = 0;
-    for (const { p, label } of train) {
-      if (label === 1) totalL++;
-      else totalP++;
-      if (p.category === null) continue;
-      const entry = perCat.get(p.category) ?? { l: 0, p: 0 };
-      if (label === 1) entry.l++;
-      else entry.p++;
-      perCat.set(p.category, entry);
-    }
-    const base = totalL + totalP === 0 ? 0.5 : totalL / (totalL + totalP);
-    const score = (p: SnapshotProtocol): number => {
-      const entry = p.category !== null ? perCat.get(p.category) : undefined;
-      const rate = entry === undefined ? base : (entry.l + 6 * base) / (entry.l + entry.p + 6);
-      const clipped = Math.min(0.999, Math.max(0.001, rate));
-      const ageYears = (ageDays(snapshot.as_of, p.listed_at) ?? 0) / 365.25;
-      return Math.log(clipped / (1 - clipped)) + 0.35 * Math.log1p(ageYears) + 0.25 * (Math.log10(p.tvl_usd) - 6);
-    };
-    aucs.push(aucOf(test.map(({ p }) => score(p)), test.map(({ label }) => label)));
+    const model = fitOdds(train, snapshot.as_of);
+    const probs = test.map(({ p }) => oddsFor(model, p, snapshot.as_of));
+    aucs.push(aucOf(probs, test.map(({ label }) => label)));
+    briers.push(meanOf(probs.map((pr, i) => (pr - test[i]!.label) * (pr - test[i]!.label))));
   }
+  const fullOdds = fitOdds(population, snapshot.as_of);
   return {
     a: capShipped ? aCap : aRaw,
     b: meanMetrics(bAll),
     c: meanMetrics(cAll),
+    blend06,
+    blend07,
+    value: valueRandom,
     time,
     calibration,
     coverage_pct: coveragePct,
@@ -1145,12 +1488,23 @@ export function runValidation(snapshot: Snapshot): Validation {
       logerr_uncapped: aRaw.logerr,
       logerr_capped: aCap.logerr,
     },
+    blend: { shipped_w: shippedW, rule: 'log error improves and NDCG@10 drop <= 0.005 vs A' },
+    gamma: { rows: gammaRows, shipped: shippedGamma },
+    terms,
     recal: {
       shipped: recalShipped,
       a_recal: aRecal,
       time_a_recal: timeARecal,
       pre_top: { pred: preTop.pred, realized: preTop.realized },
       post_top: { pred: postTop.pred, realized: postTop.realized },
+    },
+    odds: {
+      auc: meanOf(aucs),
+      brier: meanOf(briers),
+      coef: { intercept: fullOdds.intercept, cat: fullOdds.bCat, age: fullOdds.bAge, size: fullOdds.bSize },
+      n: population.length,
+      positives: population.filter((r) => r.label === 1).length,
+      splits: 10,
     },
     auc: meanOf(aucs),
     splits: 20,
@@ -1159,10 +1513,44 @@ export function runValidation(snapshot: Snapshot): Validation {
   };
 }
 
+/** The shipped term scales and blend weight, read back from a validation run. */
+export function shippedModel(validation: Validation): { wA: number; terms: TermScales } {
+  const scaleOf = (name: string): number => {
+    const row = validation.terms.find((t) => t.term.startsWith(name));
+    if (row === undefined) return 1;
+    if (row.verdict.startsWith('dropped')) return 0;
+    if (row.verdict.startsWith('shrunk')) return 0.5;
+    return 1;
+  };
+  return {
+    wA: validation.blend.shipped_w ?? 1,
+    terms: {
+      momentumWeight: 0.3,
+      maturityScale: scaleOf('maturity'),
+      breadthScale: scaleOf('breadth'),
+      offsetScale: validation.blend.shipped_w === null ? 1 : scaleOf('category offsets'),
+    },
+  };
+}
+
 // ---------------------------------------------------------------- board assembly
 
-/** Bootstrap rank and implied ranges: 200 seeded refits, range = sorted[5]..sorted[194]. */
-function bootstrapRanges(peers: SnapshotProtocol[], rows: SnapshotProtocol[], asOf: string, capShipped: boolean, recalShipped: boolean): Map<string, { rankLo: number; rankHi: number; impLo: number; impHi: number }> {
+/**
+ * Bootstrap rank and implied ranges: 200 seeded refits, range = sorted[5]..sorted[194].
+ * Each refit resamples the launched peers (book + curve refit) and the odds
+ * population (logistic refit), then ranks every board row by implied value
+ * (value x odds^gamma), so the ranges carry book, curve and odds uncertainty.
+ */
+function bootstrapRanges(
+  snapshot: Snapshot,
+  rows: SnapshotProtocol[],
+  capShipped: boolean,
+  wA: number,
+  terms: TermScales,
+  gamma: number,
+): Map<string, { rankLo: number; rankHi: number; impLo: number; impHi: number }> {
+  const peers = snapshot.protocols.filter(isLaunched).sort(bySlugAsc);
+  const population = oddsPopulation(snapshot);
   const rand = mulberry32(20261114);
   const rankSamples = new Map<string, number[]>();
   const impSamples = new Map<string, number[]>();
@@ -1170,22 +1558,18 @@ function bootstrapRanges(peers: SnapshotProtocol[], rows: SnapshotProtocol[], as
     rankSamples.set(p.slug, []);
     impSamples.set(p.slug, []);
   }
-  const baseFactors = rows.map((p) => {
-    const f = factorsFor(p, asOf);
-    return p.tvl_usd * f.momentum * f.maturity * f.breadth;
-  });
   for (let b = 0; b < 200; b++) {
     const resample: SnapshotProtocol[] = [];
     for (let i = 0; i < peers.length; i++) resample.push(peers[Math.floor(rand() * peers.length)]!);
+    const popResample: { p: SnapshotProtocol; label: number }[] = [];
+    for (let i = 0; i < population.length; i++) popResample.push(population[Math.floor(rand() * population.length)]!);
     const book = buildBook(resample);
-    const recalB = recalShipped ? fitRecalibration(resample, asOf, capShipped) : null;
-    const scored = rows.map((p, i) => {
-      const raw0 = baseFactors[i]! * multipleFor(book, p.category).multiple;
-      const shipped = capShipped ? Math.min(raw0, CAP_MULTIPLE * p.tvl_usd) : raw0;
-      if (recalB === null) return { slug: p.slug, raw: shipped };
-      const adjusted = shipped * recalFactorFor(recalB, shipped / p.tvl_usd).factor;
-      return { slug: p.slug, raw: capShipped ? Math.min(adjusted, CAP_MULTIPLE * p.tvl_usd) : adjusted };
-    });
+    const curve = fitSizeCurve(resample);
+    const odds = fitOdds(popResample, snapshot.as_of);
+    const scored = rows.map((p) => ({
+      slug: p.slug,
+      raw: predictValue(book, curve, p, snapshot.as_of, wA, capShipped, terms) * Math.pow(oddsFor(odds, p, snapshot.as_of), gamma),
+    }));
     const ordered = [...scored].sort((x, y) => y.raw - x.raw || (x.slug < y.slug ? -1 : 1));
     ordered.forEach((entry, i) => {
       rankSamples.get(entry.slug)!.push(i + 1);
@@ -1230,17 +1614,18 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const eligible = snapshot.protocols.filter(isEligible);
   const validation = runValidation(snapshot);
   const capShipped = validation.cap.shipped;
-  const recalShipped = validation.recal.shipped;
+  const { wA, terms } = shippedModel(validation);
+  const gamma = validation.gamma.shipped;
   const book = buildBook(peers);
   const curve = fitSizeCurve(peers);
+  const oddsModel = fitOdds(oddsPopulation(snapshot), snapshot.as_of);
   const rates = launchRates(snapshot);
   const watchlist = new Set(snapshot.watchlist);
-  // The shipped recalibration factors are fitted on all launched peers (the
-  // validation splits fitted theirs on train halves only); the board reads them
-  // only when the ship rule passed, and the page prints them either way.
+  // The decile recalibration factors are fitted on all launched peers and
+  // printed in the method view; V8 does not ship the recalibration (the V6
+  // verdict stands), so no board number reads them.
   const recalFit = fitRecalibration(peers, snapshot.as_of, capShipped);
-  const recal = recalShipped ? recalFit : null;
-  const ranges = bootstrapRanges(peers, eligible, snapshot.as_of, capShipped, recalShipped);
+  const ranges = bootstrapRanges(snapshot, eligible, capShipped, wA, terms, gamma);
 
   // Capital tiers read the ranked-TVL percentile: position among eligible by TVL.
   const tvlOrder = [...eligible].sort((x, y) => y.tvl_usd - x.tvl_usd || bySlugAsc(x, y));
@@ -1249,13 +1634,11 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
 
   const scored = eligible.map((p) => {
     const info = multipleFor(book, p.category);
-    const f = factorsFor(p, snapshot.as_of);
-    const raw0 = p.tvl_usd * info.multiple * f.momentum * f.maturity * f.breadth;
-    const shipped = capShipped ? Math.min(raw0, CAP_MULTIPLE * p.tvl_usd) : raw0;
-    const rc = recal === null ? { factor: 1, decile: 0 } : recalFactorFor(recal, shipped / p.tvl_usd);
-    const adjusted = shipped * rc.factor;
-    const raw = capShipped ? Math.min(adjusted, CAP_MULTIPLE * p.tvl_usd) : adjusted;
-    return { p, info, f, raw, recalFactor: rc.factor, recalDecile: rc.decile };
+    const f = scaledFactors(p, snapshot.as_of, terms);
+    const value = predictValue(book, curve, p, snapshot.as_of, wA, capShipped, terms);
+    const odds = oddsFor(oddsModel, p, snapshot.as_of);
+    const raw = value * Math.pow(odds, gamma);
+    return { p, info, f, value, odds, raw };
   });
   scored.sort((x, y) => y.raw - x.raw || bySlugAsc(x.p, y.p));
 
@@ -1264,10 +1647,14 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     const implied = Math.max(1, Math.round(s.raw));
     const rateInfo = rates.get(p.category ?? '') ?? rates.get('')!;
     const plan = farmPlan(p, capitalOf.get(p.slug)!, s.f.age);
-    const ev = rateInfo.rate * implied * 0.05 * Math.sqrt(plan.deposit / p.tvl_usd);
-    const evStrict = rateInfo.rate * implied * 0.05 * (plan.deposit / p.tvl_usd);
-    const netPerHour = (ev - plan.cost) / plan.hours;
-    const netProrata = (evStrict - plan.cost) / plan.hours;
+    // Farm EV reads the fitted odds and the undamped launch value:
+    // EV = odds x value_if_launches x 5% x share. Capital drag is the stated
+    // opportunity cost of the deposit, 5% APR over the hold.
+    const ev = s.odds * s.value * 0.05 * Math.sqrt(plan.deposit / p.tvl_usd);
+    const evStrict = s.odds * s.value * 0.05 * (plan.deposit / p.tvl_usd);
+    const capitalDrag = plan.deposit * 0.05 * (plan.holdDays / 365);
+    const netPerHour = (ev - plan.cost - capitalDrag) / plan.hours;
+    const netProrata = (evStrict - plan.cost - capitalDrag) / plan.hours;
     const range = ranges.get(p.slug)!;
     const signals: string[] = [];
     if (watchlist.has(p.slug)) signals.push('Watchlist');
@@ -1289,8 +1676,10 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       momentum: s.f.momentum,
       maturity: s.f.maturity,
       breadth: s.f.breadth,
-      recal_factor: s.recalFactor,
-      recal_decile: s.recalDecile,
+      recal_factor: 1,
+      recal_decile: 0,
+      value_usd: Math.max(1, Math.round(s.value)),
+      odds: s.odds,
       implied_value_usd: implied,
       confidence: s.info.confidence,
       conf_level: confLevel(s.info.catPeers, range.rankLo, range.rankHi),
@@ -1314,6 +1703,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       secondary_chain: plan.secondary,
       farm_cost: plan.cost,
       farm_hours: plan.hours,
+      capital_drag: capitalDrag,
       ev,
       ev_strict: evStrict,
       net_per_hour: netPerHour,
@@ -1364,10 +1754,37 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     categories: [...new Set(board.map((r) => r.category ?? 'Uncategorised'))].sort(),
     chains: [...new Set(board.flatMap((r) => r.chains))].sort(),
     cap_shipped: capShipped,
-    recalibration: { shipped: recalShipped, factors: recalFit.factors, edges: recalFit.edges, n: recalFit.n },
+    model: {
+      w_a: wA,
+      blend_shipped: validation.blend.shipped_w !== null,
+      gamma,
+      momentum_weight: terms.momentumWeight,
+      maturity_scale: terms.maturityScale,
+      breadth_scale: terms.breadthScale,
+      offset_scale: terms.offsetScale,
+      odds_coef: validation.odds.coef,
+    },
+    recalibration: { shipped: false, factors: recalFit.factors, edges: recalFit.edges, n: recalFit.n },
     bootstrap_refits: 200,
+    population: oddsPopulation(snapshot).map(({ p, label }) => ({
+      slug: p.slug,
+      category: p.category,
+      tvl_usd: p.tvl_usd,
+      age_days: ageDays(snapshot.as_of, p.listed_at),
+      label,
+    })),
     yardsticks: peers
-      .map((p) => ({ slug: p.slug, name: p.name, category: p.category, chains: p.chains, tvl_usd: p.tvl_usd, mcap_usd: p.mcap_usd!, ratio: p.mcap_usd! / p.tvl_usd }))
+      .map((p) => ({
+        slug: p.slug,
+        name: p.name,
+        category: p.category,
+        chains: p.chains,
+        tvl_usd: p.tvl_usd,
+        mcap_usd: p.mcap_usd!,
+        ratio: p.mcap_usd! / p.tvl_usd,
+        listed_at: p.listed_at,
+        held_out: p.listed_at !== null && p.listed_at > validation.time.median_listed,
+      }))
       .sort((x, y) => y.mcap_usd - x.mcap_usd || (x.slug < y.slug ? -1 : 1)),
     set_aside: {
       excluded: setAsideGroup(excludedMembers, wrappedLike),

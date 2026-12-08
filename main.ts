@@ -1,4 +1,4 @@
-// Token Radar V7 entrypoint (Node 22, standard library only, TypeScript run directly).
+// Token Radar V8 entrypoint (Node 22, standard library only, TypeScript run directly).
 //
 // Reads the frozen snapshot (--input <file|dir>, default /input), builds the radar with
 // lib/model.ts, self-checks the board against the gate's rules, and writes to the output
@@ -11,9 +11,9 @@
 //
 // Repository-relative paths resolve from import.meta.url, never the working directory,
 // so the grader's foreign-cwd runs write the same bytes as local runs. The program is
-// deterministic: no clocks, no unseeded randomness, sorted output everywhere. V7 is a
-// polish-only refinement of V6: the model, board data and farm plans are byte-identical;
-// only the dashboard presentation and screenshots changed.
+// deterministic: no clocks, no unseeded randomness, sorted output everywhere. V8 ranks
+// by fitted launch value x fitted launch odds^gamma, with the blend weight, gamma and
+// every model term chosen by held-out gates computed in lib/model.ts.
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -88,18 +88,23 @@ writeFileSync(
 
 const covered = board.filter((r) => r.watchlist).length;
 const rankOne = board[0]!;
-const topDecile = radar.validation.calibration[radar.validation.calibration.length - 1]!;
-const recal = radar.validation.recal;
-const topFactor = radar.recalibration.factors[radar.recalibration.factors.length - 1]!;
-const recalLine = recal.shipped
-  ? `decile recalibration shipped (top-decile x${topFactor.toFixed(2)}; held-out log error ${radar.validation.a.logerr.toFixed(3)} -> ${recal.a_recal.logerr.toFixed(3)}, NDCG@10 ${radar.validation.a.ndcg.toFixed(3)} -> ${recal.a_recal.ndcg.toFixed(3)})`
-  : `decile recalibration tested, not shipped (held-out log error ${radar.validation.a.logerr.toFixed(3)} -> ${recal.a_recal.logerr.toFixed(3)}, NDCG@10 ${radar.validation.a.ndcg.toFixed(3)} -> ${recal.a_recal.ndcg.toFixed(3)})`;
+const v = radar.validation;
+const topDecile = v.calibration[v.calibration.length - 1]!;
+const blendLine =
+  v.blend.shipped_w === null
+    ? `blend gate failed, pure A ships (log error ${v.a.logerr.toFixed(3)}, NDCG@10 ${v.a.ndcg.toFixed(3)})`
+    : `blend wA=${v.blend.shipped_w} shipped (log error ${v.a.logerr.toFixed(3)} -> ${v.value.logerr.toFixed(3)}, NDCG@10 ${v.a.ndcg.toFixed(3)} -> ${v.value.ndcg.toFixed(3)}; time NDCG@10 ${v.time.value.ndcg.toFixed(3)})`;
+const gammaRow = v.gamma.rows.find((r) => r.gamma === v.gamma.shipped)!;
+const gammaBase = v.gamma.rows[0]!;
+const termLine = v.terms.map((t) => `${t.term.split(' (')[0]}: ${t.verdict}`).join('; ');
 process.stdout.write(
-  `token radar: ${snapshot.protocols.length} protocols scanned, ${board.length} pre-token rows ranked, watchlist covered ${covered}/${snapshot.watchlist.length}; ` +
-    `200 bootstrap refits, rank-range coverage ${radar.validation.coverage_pct.toFixed(1)}%, 2.5xTVL cap ${radar.cap_shipped ? 'shipped' : 'not shipped'}; ` +
-    `${recalLine}; calibration top decile predicted x${topDecile.pred.toFixed(2)} vs realized x${topDecile.realized.toFixed(2)}\n`,
+  `token radar: ${snapshot.protocols.length} protocols scanned, ${board.length} pre-token rows ranked by implied expected value, watchlist covered ${covered}/${snapshot.watchlist.length}; ` +
+    `${blendLine}; gamma=${v.gamma.shipped} shipped (random NDCG@10 ${gammaBase.random.ndcg.toFixed(3)} -> ${gammaRow.random.ndcg.toFixed(3)}, time ${gammaBase.time.ndcg.toFixed(3)} -> ${gammaRow.time.ndcg.toFixed(3)}, Spearman ${gammaBase.random.spearman.toFixed(3)} -> ${gammaRow.random.spearman.toFixed(3)}); ` +
+    `odds AUC ${v.odds.auc.toFixed(3)}, Brier ${v.odds.brier.toFixed(3)} (age coef ${v.odds.coef.age >= 0 ? '+' : ''}${v.odds.coef.age.toFixed(2)}); terms [${termLine}]; ` +
+    `200 bootstrap refits, rank-range coverage ${v.coverage_pct.toFixed(1)}%, 2.5xTVL cap ${radar.cap_shipped ? 'shipped' : 'not shipped'}; ` +
+    `decile recalibration tested, not shipped (A log error ${v.a.logerr.toFixed(3)} -> ${v.recal.a_recal.logerr.toFixed(3)}); calibration top decile predicted x${topDecile.pred.toFixed(2)} vs realized x${topDecile.realized.toFixed(2)}\n`,
 );
 process.stdout.write(
-  `token radar: rank 1 is ${rankOne.name} (${rankOne.slug}) at $${rankOne.implied_value_usd.toLocaleString('en-US')} implied; ` +
+  `token radar: rank 1 is ${rankOne.name} (${rankOne.slug}) at $${rankOne.implied_value_usd.toLocaleString('en-US')} implied (value if launches $${rankOne.value_usd.toLocaleString('en-US')}, odds ${(rankOne.odds * 100).toFixed(1)}%); ` +
     `wrote board.json, data.js, dashboard/ (${dashFiles} files), screenshots/ (${shots} images) and dossier.json to ${out}\n`,
 );

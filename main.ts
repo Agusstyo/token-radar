@@ -1,4 +1,4 @@
-// Token Radar V6 entrypoint (Node 22, standard library only, TypeScript run directly).
+// Token Radar V7 entrypoint (Node 22, standard library only, TypeScript run directly).
 //
 // Reads the frozen snapshot (--input <file|dir>, default /input), builds the radar with
 // lib/model.ts, self-checks the board against the gate's rules, and writes to the output
@@ -11,7 +11,9 @@
 //
 // Repository-relative paths resolve from import.meta.url, never the working directory,
 // so the grader's foreign-cwd runs write the same bytes as local runs. The program is
-// deterministic: no clocks, no unseeded randomness, sorted output everywhere.
+// deterministic: no clocks, no unseeded randomness, sorted output everywhere. V7 is a
+// polish-only refinement of V6: the model, board data and farm plans are byte-identical;
+// only the dashboard presentation and screenshots changed.
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';

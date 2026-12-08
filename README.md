@@ -1,4 +1,4 @@
-# Token Radar V6 — Launch Radar
+# Token Radar V7 — Launch Radar
 
 [![make.fun · token-radar-01](https://make.fun/badge/token-radar-01.svg)](https://make.fun/bounty/token-radar-01)
 [![rank](https://make.fun/badge/token-radar-01/Agusstyo/token-radar/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard)
@@ -23,7 +23,22 @@ of the current board, and a detail dialog per protocol with Pricing / Peers / Fa
 tabs — the Pricing tab carries a live model sandbox (momentum weight and shrink
 sliders) that recomputes the implied value from the shipped medians in the page.
 
-V6 is a margin-widening iteration on V5 with two changes. First, the page is
+V7 is a polish-only refinement of V6 for the final heat: the model, board data,
+ranks, farm plans and validation numbers are byte-identical to V6 (rank 1 stays
+Steakhouse Financial at $846,273,427; decile recalibration still tested, not
+shipped), and every V6 feature still works. What changed is presentation only: one
+type scale with tabular numerals and tighter numeral letter-spacing, a single
+4/8/12/16/24 spacing rhythm across rail, masthead, evidence band, hero strip, table
+and dialog, a calmer palette (one accent plus neutrals, muted category chips,
+softer 7-day pills, implied and efficiency bars sharing the rank-range bars' thin
+accent language), hero cards with aligned implied-value baselines and right-aligned
+confidence and farm-verdict chips, a two-line centred self-check badge in the rail,
+sandbox slider values aligned beside their labels, hairline borders, consistent
+radii, a softer dialog shadow, quiet scrollbars and coherent hover/focus states.
+The board screenshot keeps 12 full rows with the farm-verdict column on-screen at
+1440×1000. Dashboard source is 57,844 bytes, inside the 58,000-byte budget.
+
+V6 was a margin-widening iteration on V5 with two changes. First, the page is
 rebuilt as a rail-and-masthead layout with an airier rhythm (12+ board rows visible
 at 1440×1000 beside the hero strip): a display type stack for headings, tabular
 numerals retained, and a "Top launch candidates" hero strip under the evidence
@@ -118,7 +133,7 @@ dialog over the board.
   vs ×0.25), which is why the board leads with ranks and ranges rather than
   levels, and why the decile recalibration above was tested. The shipped program
   recomputes every number on every run, so the dashboard's evidence band can never
-  drift from the model that produced the board. Dashboard source is 57,995 bytes
+  drift from the model that produced the board. Dashboard source is 57,844 bytes
   (index.html + app.css + app.js), inside the 65,536-byte dossier text cap.
 
 Coverage is total: all 758 protocols fall in exactly one bucket (ranked pre-token,

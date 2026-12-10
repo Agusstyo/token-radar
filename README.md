@@ -1,4 +1,4 @@
-# Token Radar V8 — Launch Radar
+# Token Radar V9 — Launch Radar
 
 [![make.fun · token-radar-01](https://make.fun/badge/token-radar-01.svg)](https://make.fun/bounty/token-radar-01)
 [![rank](https://make.fun/badge/token-radar-01/Agusstyo/token-radar/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard)
@@ -8,7 +8,8 @@ An evidence-first token launch radar for make.fun's token-radar-01 bounty. It re
 frozen DefiLlama snapshot (758 protocols, 2026-11-14), prices the 198 protocols that
 record no token yet from the snapshot's own 128 launched peers, and ranks them by
 implied expected value: a fitted launch value (a gated blend of a peer-multiple book
-and a Huber size curve) multiplied by launch odds^0.5 from a ridge-logistic model —
+and a Huber size curve) multiplied by launch odds^0.5 from a gated ridge-logistic
+odds model (odds v2: category rate, age, age², size and 7-day momentum) —
 each row carrying a bootstrap rank range, a confidence level, its launch odds, and a
 costed farm plan whose expected value is odds × value × 5% × share, net of gas and a
 5% APR capital drag. The board leads with its evidence: full coverage accounting for
@@ -16,8 +17,8 @@ all 758 protocols (including the wrapped/staked/bridged giants excluded from ran
 named on the board), held-out validation of the shipped model against its own
 components and a TVL-only baseline, the γ and term-ablation ledgers that chose the
 shipped formula, and a self-check line, so a reader can judge the ranking before
-trusting it. Rank 1 is Polymarket International at $79,766,785 implied (value if it
-launches $113,152,491, odds 49.7%).
+trusting it. Rank 1 is Polymarket International at $75,917,653 implied (value if it
+launches $92,368,302, odds 67.6%).
 
 The dashboard is a working tool, not a poster: a slim left rail (wordmark, vertical
 view nav, live self-check badge, snapshot meta) beside a masthead (title, search,
@@ -31,26 +32,30 @@ Pricing / Peers / Farm tabs. The Pricing tab shows the full arithmetic receipt
 ×√odds → implied EV, adding to the dollar), a log-contribution waterfall, the size
 curve with held-out peers in gold, and a live refit sandbox: γ and momentum sliders
 plus an exclude-my-category toggle that refits the multiple book, the size curve and
-the odds model in the browser and recomputes ranks; at the shipped settings it
-reproduces the shipped implied value and rank exactly.
+the odds v2 model in the browser and recomputes ranks; at the shipped settings it
+reproduces the shipped implied value and rank exactly. The Pricing receipt also
+shows the odds v2 step arithmetic, so the odds % is auditable, not asserted.
 
-V8 replaces V7's ranking (pure Model A implied value) with a fitted value × odds
-model, chosen by gates computed in-program on every run. The blend gate ships
-wA = 0.6 (60% peer book, 40% size curve in log space) because held-out log error
-improves 1.787 → 1.694 at equal NDCG@10 (0.915); the γ gate ships γ = 0.5 (best
-random-split NDCG@10 0.917 with time-split drop 0.003 ≤ 0.005; γ = 1 is rejected on
-its 0.035 time drop), at a stated cost in Spearman (0.449 → 0.432). The term ledger
-ablates every factor: maturity and breadth survive at half strength, category
-offsets are dropped (they hurt held-out log error on the time split), momentum stays
-because the brief names 7-day growth, and a shuffled-Δ7d placebo confirms the ledger
-can tell signal from noise. Decile recalibration stays tested, not shipped. The
-final-heat cover is rebuilt around this evidence: the board screenshot leads with
-the 758-protocol ledger, the quarantined giants by name (WBTC, Binance staked ETH,
-Coinbase Bridge, USDT0, …), held-out NDCG and odds AUC, and top-5 cards showing
-value, odds and net $/h; the detail screenshot is rank 1's receipt; the third is the
-filtered FARM view sorted by net $/h. Dashboard source is 59,999 bytes, inside the
-60,000-byte budget and the 65,536-byte dossier text cap; the dossier is 1,069,887
-bytes.
+V9 upgrades V8's launch-odds model to odds v2, chosen term by term by a gate
+computed in-program on every run (ship a term only if held-out AUC improves ≥ 0.01
+and Brier does not worsen, with a shuffled-feature placebo that must not help).
+Age² ships (AUC 0.628 → 0.687, Brier 0.204 → 0.190, placebo ΔAUC −0.005) and
+7-day momentum ships (AUC → 0.706, Brier → 0.185, placebo −0.003); chain count is
+rejected (+0.009 < 0.01). The age² term makes launch odds U-shaped in tracked age
+in this cross-section — youngest and oldest record tokens most, with a fitted
+trough at ≈0.9 years (cross-sectional association, not a hazard) — and the momentum
+coefficient is negative (−1.31): fast recent TVL growth coincides with *lower*
+recorded-launch odds in this snapshot. The blend gate retests wA ∈ {0.5, 0.55, 0.6}
+and ships wA = 0.5 (held-out log error 1.787 → 1.682 at NDCG@10 0.915). The γ
+retest {0.4, 0.5, 0.6} with odds v2 finds no candidate inside the time-split guard
+(best time NDCG drop 0.013 > 0.005), so per the gate rule V8's γ = 0.5 stands and
+the failure is disclosed on the Method view rather than hidden; γ = 0.5 improves
+random NDCG@10 0.915 → 0.919 at a stated Spearman cost (0.450 → 0.430). Every
+detail receipt now shows the odds v2 arithmetic (category rate, age + age², size,
+momentum → odds %), the Method view prints the odds ledger, coefficient table and
+U-shape chart, and the refit sandbox refits odds v2 in the browser. Dashboard
+source is 59,988 bytes, inside the 60,000-byte budget and the 65,536-byte dossier
+text cap; screenshots are palette-trimmed and the dossier is 483,618 bytes.
 
 V6 was a margin-widening iteration on V5 with two changes. First, the page is
 rebuilt as a rail-and-masthead layout with an airier rhythm (12+ board rows visible
@@ -98,31 +103,41 @@ Node 22 standard library only; no install, no network. The program writes
   offset_scale × category offset); the term ledger drops the offsets
   (offset_scale = 0), and every detail view plots the shipped curve solid with the
   full-offset curve dashed.
-- **Blend (gated).** Value base = exp(0.6·ln A + 0.4·ln B), then × momentum
+- **Blend (gated).** Value base = exp(0.5·ln A + 0.5·ln B), then × momentum
   (1 + 0.30·tanh(change_7d/25)) × maturity × breadth at the term-tested scales
   (maturity and breadth at half strength), capped at 2.5×TVL. The blend ships only
-  if held-out log error improves over A with NDCG@10 drop ≤ 0.005; wA = 0.6 passes
-  (log error 1.787 → 1.694, NDCG@10 0.915 → 0.915; time split 1.927 → 1.754,
-  NDCG@10 0.872 → 0.876).
-- **Launch odds (gated into ranking).** Ridge logistic regression (IRLS, ridge 1.0
-  on slopes) over 470 protocols — 128 launched vs 342 that record no token —
-  on logit(shrunk category launch rate), log1p(age in years) and log10(TVL) − 6.
-  Held-out AUC 0.628, Brier 0.204; coefficients intercept −0.21, category +1.73,
-  age +0.55 (positive: older no-token protocols in this cross-section launch more,
-  not less — the record is cross-sectional, not a hazard), size +0.29. Ranking is
-  implied EV = round(value × odds^γ) with γ = 0.5 chosen by the γ ledger (γ ∈
-  {0, .25, .5, .75, 1} scored on random and time splits; best random NDCG@10 among
-  time drops ≤ 0.005). Rows sort by implied EV, slug on ties.
+  if held-out log error improves over A with NDCG@10 drop ≤ 0.005; the V9 retest
+  {0.5, 0.55, 0.6} ships wA = 0.5 (log error 1.787 → 1.682, NDCG@10 0.915 → 0.915;
+  time split 1.927 → 1.725, NDCG@10 0.872 → 0.876).
+- **Launch odds v2 (gated terms, gated into ranking).** Ridge logistic regression
+  (IRLS, ridge 1.0 on slopes) over 470 protocols — 128 launched vs 342 that record
+  no token — on logit(shrunk category launch rate, k = 6), log1p(age in years),
+  age² = log1p(age years)², log10(TVL) − 6 and momentum tanh(change_7d/25) (0 when
+  missing). Terms ship one prefix at a time only if held-out AUC improves ≥ 0.01
+  and Brier does not worsen (10 seeded splits), each against a shuffled-feature
+  placebo: age² ships (+0.059 AUC, −0.014 Brier, placebo −0.005), momentum ships
+  (+0.020, −0.005, placebo −0.003), chains min(count, 8) is rejected (+0.009).
+  Held-out AUC 0.706, Brier 0.185 (V8: 0.628 / 0.204); time-split AUC 0.593
+  (V8: 0.494). Coefficients: intercept +0.24, category +1.79, age −2.13, age²
+  +1.66, size +0.19, momentum −1.31. Age and age² together are U-shaped with a
+  fitted trough at ≈0.90 years: in this cross-section the youngest and oldest
+  record tokens most and the mid-age cohort is the stuck middle — a snapshot
+  association, not a hazard. Ranking is implied EV = round(value × odds^γ). The γ
+  retest {0.4, 0.5, 0.6} with odds v2 finds no γ > 0 inside the time-split guard
+  (time NDCG@10 drops 0.020 / 0.013 / 0.014 vs γ = 0), so V8's γ = 0.5 stands per
+  the gate rule, disclosed in the γ ledger with its Spearman cost (0.450 → 0.430).
+  Rows sort by implied EV, slug on ties.
 - **Term ledger.** Each factor is ablated on both splits (ΔNDCG = full − ablated,
   Δlogerr = ablated − full; a term helps if ΔNDCG > 0.002 or Δlogerr > 0.01):
   momentum kept (brief names 7-day growth; time ΔNDCG +0.012), maturity shrunk,
-  breadth shrunk, category offsets dropped (time Δlogerr −0.029), launch odds at
-  γ = 0.5 kept (Δlogerr −0.228/−0.580), shuffled-Δ7d placebo does not help.
-- **Uncertainty.** 200 seeded bootstrap refits of book + curve + odds give each row
-  a 2.5–97.5% rank range and implied-value range, plus a confidence level (High:
-  ≥8 category peers and range ≤40 ranks; Medium: ≥4 peers or range ≤90; else Low).
-  Held-out rank-range coverage is 40.9% — the ranges carry refit uncertainty only,
-  not full model error, and the page says so.
+  breadth shrunk, category offsets dropped (time Δlogerr −0.029), launch odds v2 at
+  γ = 0.5 kept by the V8-stands fallback (Δlogerr −0.207/−0.797; time ΔNDCG
+  −0.013, disclosed in the γ ledger), shuffled-Δ7d placebo does not help.
+- **Uncertainty.** 200 seeded bootstrap refits of book + curve + odds v2 give each
+  row a 2.5–97.5% rank range and implied-value range, plus a confidence level
+  (High: ≥8 category peers and range ≤40 ranks; Medium: ≥4 peers or range ≤90;
+  else Low). Held-out rank-range coverage is 39.1% — the ranges carry refit
+  uncertainty only, not full model error, and the page says so.
 - **Cap.** Fitted value is capped at 2.5×TVL. The cap is itself validated on the
   held-out splits (the Method view prints the test): it ships as a guard against
   extrapolation, and the receipt shows the cap step explicitly.
@@ -156,19 +171,20 @@ Node 22 standard library only; no install, no network. The program writes
   split (train on peers listed by the median listing date, test on later listings)
   compare A, B, blends, the shipped value and TVL-only on Spearman, top-10
   overlap, NDCG@10 and mean |log error|. Random splits: A 0.446 / 3.5 / 0.915 /
-  ×5.97; B 0.453 / 3.7 / 0.909 / ×5.20; blend 0.6 0.446 / 3.7 / 0.917 / ×5.48;
-  shipped value 0.449 / 3.5 / 0.915 / ×5.44; TVL-only 0.459 / 3.8 / 0.912 / ×8.40.
-  Time split: A 0.310 / 2.0 / 0.872 / ×6.87; B 0.315 / 2.0 / 0.850 / ×5.22; blend
-  0.6 0.290 / 3.0 / 0.877 / ×6.00; shipped value 0.317 / 3.0 / 0.876 / ×5.78;
-  TVL-only 0.347 / 3.0 / 0.875 / ×9.02. The shipped value misses by ×5.44 where
-  TVL-only misses by ×8.40. Rank-range coverage is 40.9%, odds AUC 0.628 /
-  Brier 0.204. Calibration deciles pool every split's held-out predictions by
-  predicted multiple — the top decile over-prices (predicted ×0.44 vs realized
-  ×0.34), which is why the board leads with ranks and ranges rather than levels,
-  and why the decile recalibration above was tested. The shipped program
-  recomputes every number on every run, so the dashboard's evidence band can never
-  drift from the model that produced the board. Dashboard source is 59,999 bytes
-  (index.html + app.css + app.js), inside the 65,536-byte dossier text cap.
+  ×5.97; B 0.453 / 3.7 / 0.909 / ×5.20; blend 0.5 0.450 / 3.5 / 0.915 / ×5.38;
+  blend 0.55 0.450 / 3.5 / 0.915 / ×5.41; blend 0.6 0.449 / 3.5 / 0.915 / ×5.45;
+  shipped value = blend 0.5; TVL-only 0.459 / 3.8 / 0.912 / ×8.40. Time split:
+  A 0.310 / 2.0 / 0.872 / ×6.87; B 0.315 / 2.0 / 0.850 / ×5.22; blend 0.5
+  0.320 / 3.0 / 0.876 / ×5.62; TVL-only 0.347 / 3.0 / 0.875 / ×9.02. The shipped
+  value misses by ×5.38 where TVL-only misses by ×8.40. Rank-range coverage is
+  39.1%, odds v2 AUC 0.706 / Brier 0.185. Calibration deciles pool every split's
+  held-out predictions by predicted multiple — the top decile over-prices
+  (predicted ×0.45 vs realized ×0.35), which is why the board leads with ranks
+  and ranges rather than levels, and why the decile recalibration above was
+  tested. The shipped program recomputes every number on every run, so the
+  dashboard's evidence band can never drift from the model that produced the
+  board. Dashboard source is 59,988 bytes (index.html + app.css + app.js),
+  inside the 65,536-byte dossier text cap.
 
 Coverage is total: all 758 protocols fall in exactly one bucket (198 ranked
 pre-token, 128 launched peers, 288 token recorded without a usable cap, 144

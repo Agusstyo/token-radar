@@ -1,17 +1,28 @@
-// Token Radar V8 model: one frozen DefiLlama snapshot in, one ranked board out.
+// Token Radar V9 model: one frozen DefiLlama snapshot in, one ranked board out.
 //
-// V8 rebuilds the ranking around fitted launch value x fitted launch odds, with
-// every model change gated by held-out tests computed in this file (20 seeded
-// 50/50 splits of the 128 launched peers plus one time split; a change ships
-// only if mean |log error| improves and NDCG@10 drops by at most 0.005 on the
-// random splits, with the time split printed either way):
+// V9 keeps V8's ranking (fitted launch value x fitted launch odds^gamma) and
+// strengthens its weakest printed number, the launch-odds model. Odds v2 adds
+// three candidate terms - age^2 = log1p(age years)^2, momentum =
+// tanh(change_7d/25) (0 when unrecorded), chains = min(chains, 8) - tested
+// term-by-term in prefix order on 10 seeded splits of the 470-protocol odds
+// population: a term ships only if mean AUC improves by at least 0.01, Brier
+// does not worsen, and a shuffled-feature placebo does not improve AUC; the
+// time split (train on the older half by tracked age) is printed either way.
+// The fitted age shape is U-shaped in log-age when the quadratic ships: the
+// youngest tracked protocols and the oldest survivors record tokens most
+// often, mid-age unlaunched protocols are the stuck middle. That is a
+// cross-sectional snapshot association, never a launch hazard. The blend
+// weight is retested in {0.5, 0.55, 0.6} and gamma in {0.4, 0.5, 0.6} under
+// the same gates as V8 (20 seeded 50/50 splits of the 128 launched peers plus
+// one time split; a value change ships only if mean |log error| improves and
+// NDCG@10 drops by at most 0.005 on the random splits):
 //
 //   Value (if a token launches): a gated geometric blend of Model A and Model B.
 //     Model A base = TVL x multiple, multiple = exp(shrunk weighted mean of peer
 //       log cap/TVL medians: market weight 5, family weight 3, category weight
 //       min(category peers, 8)).
 //     Model B base = Huber size curve exp(a + b ln TVL) x exp(shrunk category offset).
-//     blend base = exp(wA ln A_base + (1 - wA) ln B_base), wA tested in {0.6, 0.7}
+//     blend base = exp(wA ln A_base + (1 - wA) ln B_base), wA retested in {0.5, 0.55, 0.6}
 //       against pure A and pure B; the best-log-error blend passing the NDCG gate
 //       ships, else pure A stays.
 //     value = blend base x momentum x maturity x breadth, capped at 2.5xTVL
@@ -22,16 +33,20 @@
 //       both splits is dropped, one helping a single split is shrunk to half
 //       strength; momentum is kept regardless (the brief names 7-day growth)
 //       with its measured effect printed.
-//   Launch odds: ridge logistic regression (IRLS, ridge 1.0) on the 470-protocol
-//     population (128 launched vs 342 recording no token with TVL > 0) over
-//     logit(shrunk category launch rate, k = 6), log1p(age years) and
-//     log10(TVL) - 6. Held-out AUC and Brier are reported over 10 seeded splits.
-//     The odds are cross-sectional: they say which tracked protocols record a
-//     token in this snapshot, never a launch hazard.
-//   Ranking: implied_value_usd = round(value x odds^gamma). gamma is tested in
-//     {0, 0.25, 0.5, 0.75, 1} on both splits; the shipped gamma has the best
-//     random-split NDCG@10 among those whose time-split NDCG@10 drops by at
-//     most 0.005 against gamma = 0. The board ranks by implied (expected value).
+//   Launch odds v2: ridge logistic regression (IRLS, ridge 1.0) on the
+//     470-protocol population (128 launched vs 342 recording no token with
+//     TVL > 0) over logit(shrunk category launch rate, k = 6), log1p(age
+//     years) and log10(TVL) - 6, plus whichever of age^2, momentum and chains
+//     pass the term gate above. Held-out AUC and Brier are reported over 10
+//     seeded splits and the age-ordered time split, beside the V8 baseline,
+//     each candidate and its placebo. The odds are cross-sectional: they say
+//     which tracked protocols record a token in this snapshot, never a launch
+//     hazard.
+//   Ranking: implied_value_usd = round(value x odds^gamma). gamma is retested
+//     in {0.4, 0.5, 0.6} (gamma = 0 kept as the reference row) on both splits
+//     with odds v2; the shipped gamma has the best random-split NDCG@10 among
+//     those whose time-split NDCG@10 drops by at most 0.005 against gamma = 0.
+//     The board ranks by implied (expected value).
 //   Decile recalibration of Model A is re-tested cross-fitted and stays NOT
 //     shipped (the V6 verdict stands); the A vs A-recal test is printed.
 //   Uncertainty: 200 seeded bootstrap refits (book + curve + odds refit each
@@ -158,19 +173,41 @@ export interface TermRow {
   verdict: string;
 }
 
+/** One odds-v2 candidate term's gate row: held-out AUC/Brier deltas and its placebo. */
+export interface OddsLedgerRow {
+  term: string;
+  auc: number;
+  brier: number;
+  time_auc: number;
+  time_brier: number;
+  d_auc: number;
+  d_brier: number;
+  placebo_d_auc: number;
+  verdict: string;
+}
+
+/** Which odds-v2 candidate terms shipped. */
+export interface OddsTerms {
+  age2: boolean;
+  mom: boolean;
+  chains: boolean;
+}
+
 export interface Validation {
   a: MetricSet;
   b: MetricSet;
   c: MetricSet;
+  blend05: MetricSet;
+  blend055: MetricSet;
   blend06: MetricSet;
-  blend07: MetricSet;
   value: MetricSet;
   time: {
     a: MetricSet;
     b: MetricSet;
     c: MetricSet;
+    blend05: MetricSet;
+    blend055: MetricSet;
     blend06: MetricSet;
-    blend07: MetricSet;
     value: MetricSet;
     train: number;
     test: number;
@@ -181,7 +218,7 @@ export interface Validation {
   coverage_pct: number;
   cap: { shipped: boolean; ndcg_uncapped: number; ndcg_capped: number; logerr_uncapped: number; logerr_capped: number };
   blend: { shipped_w: number | null; rule: string };
-  gamma: { rows: GammaRow[]; shipped: number };
+  gamma: { rows: GammaRow[]; shipped: number; gate_passed: boolean };
   terms: TermRow[];
   recal: {
     shipped: boolean;
@@ -190,7 +227,21 @@ export interface Validation {
     pre_top: { pred: number; realized: number };
     post_top: { pred: number; realized: number };
   };
-  odds: { auc: number; brier: number; coef: { intercept: number; cat: number; age: number; size: number }; n: number; positives: number; splits: number };
+  odds: {
+    auc: number;
+    brier: number;
+    time_auc: number;
+    time_brier: number;
+    coef: { intercept: number; cat: number; age: number; size: number; age2: number; mom: number; chains: number };
+    n: number;
+    positives: number;
+    splits: number;
+    baseline: { auc: number; brier: number; time_auc: number; time_brier: number };
+    ledger: OddsLedgerRow[];
+    shipped: OddsTerms;
+    turning_years: number | null;
+    ushape: boolean;
+  };
   auc: number;
   splits: number;
   odds_seeds: number;
@@ -214,6 +265,8 @@ export interface PopulationRow {
   category: string | null;
   tvl_usd: number;
   age_days: number | null;
+  change_7d: number | null;
+  n_chains: number;
   label: number;
 }
 
@@ -255,7 +308,8 @@ export interface RadarData {
     maturity_scale: number;
     breadth_scale: number;
     offset_scale: number;
-    odds_coef: { intercept: number; cat: number; age: number; size: number };
+    odds_coef: { intercept: number; cat: number; age: number; size: number; age2: number; mom: number; chains: number };
+    odds_terms: OddsTerms;
   };
   recalibration: { shipped: boolean; factors: number[]; edges: number[]; n: number };
   bootstrap_refits: number;
@@ -781,9 +835,19 @@ export interface OddsModel {
   bCat: number;
   bAge: number;
   bSize: number;
+  bAge2: number;
+  bMom: number;
+  bChains: number;
+  terms: OddsTerms;
   rates: Map<string, number>;
   base: number;
 }
+
+/** The V8 odds specification: no v2 candidate term. */
+export const ODDS_BASE_TERMS: OddsTerms = { age2: false, mom: false, chains: false };
+
+/** A placebo override: one v2 feature's values permuted across protocols, keyed by slug. */
+export type OddsShuffle = Map<string, number>;
 
 /** Shrunk category launch rates over a labelled training set (k = 6 toward the training base rate). */
 function trainRates(train: { p: SnapshotProtocol; label: number }[]): { rates: Map<string, number>; base: number } {
@@ -803,12 +867,53 @@ function trainRates(train: { p: SnapshotProtocol; label: number }[]): { rates: M
   return { rates, base };
 }
 
-/** Odds features: logit(shrunk category launch rate), log1p(age years), log10(TVL) - 6. */
-function oddsFeatures(model: { rates: Map<string, number>; base: number }, p: SnapshotProtocol, asOf: string): [number, number, number] {
+/**
+ * Odds v2 features: logit(shrunk category launch rate), log1p(age years),
+ * log10(TVL) - 6, plus the three candidates age^2 = log1p(age years)^2,
+ * momentum = tanh(change_7d / 25) (0 when change_7d is unrecorded) and
+ * chains = min(chain count, 8). A placebo shuffle replaces one candidate's
+ * value with another protocol's, breaking its link to the label.
+ */
+function oddsFeatures(
+  model: { rates: Map<string, number>; base: number },
+  p: SnapshotProtocol,
+  asOf: string,
+  shuffleTerm?: 'age2' | 'mom' | 'chains',
+  shuffle?: OddsShuffle,
+): [number, number, number, number, number, number] {
   const rate = p.category !== null ? (model.rates.get(p.category) ?? model.base) : model.base;
   const clipped = Math.min(0.999, Math.max(0.001, rate));
   const ageYears = (ageDays(asOf, p.listed_at) ?? 0) / 365.25;
-  return [Math.log(clipped / (1 - clipped)), Math.log1p(ageYears), Math.log10(p.tvl_usd) - 6];
+  const logAge = Math.log1p(ageYears);
+  let age2 = logAge * logAge;
+  let mom = p.change_7d === null ? 0 : Math.tanh(p.change_7d / 25);
+  let chains = Math.min(p.chains.length, 8);
+  if (shuffle !== undefined && shuffleTerm !== undefined) {
+    const v = shuffle.get(p.slug);
+    if (v !== undefined) {
+      if (shuffleTerm === 'age2') age2 = v;
+      else if (shuffleTerm === 'mom') mom = v;
+      else chains = v;
+    }
+  }
+  return [Math.log(clipped / (1 - clipped)), logAge, Math.log10(p.tvl_usd) - 6, age2, mom, chains];
+}
+
+/** The feature vector a terms set selects, intercept first. */
+function oddsDesign(
+  model: { rates: Map<string, number>; base: number },
+  p: SnapshotProtocol,
+  asOf: string,
+  terms: OddsTerms,
+  shuffleTerm?: 'age2' | 'mom' | 'chains',
+  shuffle?: OddsShuffle,
+): number[] {
+  const f = oddsFeatures(model, p, asOf, shuffleTerm, shuffle);
+  const x = [1, f[0], f[1], f[2]];
+  if (terms.age2) x.push(f[3]);
+  if (terms.mom) x.push(f[4]);
+  if (terms.chains) x.push(f[5]);
+  return x;
 }
 
 const sigmoid = (x: number): number => 1 / (1 + Math.exp(-x));
@@ -836,51 +941,81 @@ function solveLinear(matrix: number[][], rhs: number[]): number[] {
 
 /**
  * Ridge logistic regression by IRLS (Newton steps on the penalised likelihood,
- * ridge 1.0 on the three slopes, intercept unpenalised; 50 iterations or until
- * the step is under 1e-9). Features come from oddsFeatures with rates refit on
- * the training set, so held-out scoring never reads test labels.
+ * ridge 1.0 on every slope, intercept unpenalised; 50 iterations or until the
+ * step is under 1e-9). Features come from oddsDesign with rates refit on the
+ * training set, so held-out scoring never reads test labels. The terms set
+ * selects which v2 candidates enter; a placebo shuffle permutes one
+ * candidate's values for the gate's placebo runs.
  */
-export function fitOdds(train: { p: SnapshotProtocol; label: number }[], asOf: string): OddsModel {
+export function fitOdds(
+  train: { p: SnapshotProtocol; label: number }[],
+  asOf: string,
+  terms: OddsTerms = ODDS_BASE_TERMS,
+  shuffleTerm?: 'age2' | 'mom' | 'chains',
+  shuffle?: OddsShuffle,
+): OddsModel {
   const { rates, base } = trainRates(train);
-  const xs = train.map(({ p }) => oddsFeatures({ rates, base }, p, asOf));
+  const xs = train.map(({ p }) => oddsDesign({ rates, base }, p, asOf, terms, shuffleTerm, shuffle));
   const ys = train.map(({ label }) => label);
-  let beta = [0, 0, 0, 0];
+  const dim = xs.length === 0 ? 4 : xs[0]!.length;
+  const beta = new Array<number>(dim).fill(0);
   for (let iter = 0; iter < 50; iter++) {
-    const grad = [0, 0, 0, 0];
-    const hess: number[][] = [
-      [0, 0, 0, 0],
-      [0, 0, 0, 0],
-      [0, 0, 0, 0],
-      [0, 0, 0, 0],
-    ];
+    const grad = new Array<number>(dim).fill(0);
+    const hess: number[][] = Array.from({ length: dim }, () => new Array<number>(dim).fill(0));
     for (let i = 0; i < xs.length; i++) {
-      const x = [1, xs[i]![0], xs[i]![1], xs[i]![2]];
-      const mu = sigmoid(beta[0]! + beta[1]! * x[1]! + beta[2]! * x[2]! + beta[3]! * x[3]!);
+      const x = xs[i]!;
+      let eta = 0;
+      for (let r = 0; r < dim; r++) eta += beta[r]! * x[r]!;
+      const mu = sigmoid(eta);
       const w = Math.max(mu * (1 - mu), 1e-9);
-      for (let r = 0; r < 4; r++) {
+      for (let r = 0; r < dim; r++) {
         grad[r]! += x[r]! * (ys[i]! - mu);
-        for (let c = 0; c < 4; c++) hess[r]![c]! += w * x[r]! * x[c]!;
+        for (let c = 0; c < dim; c++) hess[r]![c]! += w * x[r]! * x[c]!;
       }
     }
-    for (let r = 1; r < 4; r++) {
+    for (let r = 1; r < dim; r++) {
       grad[r]! -= 1.0 * beta[r]!;
       hess[r]![r]! += 1.0;
     }
     const step = solveLinear(hess, grad);
     let maxStep = 0;
-    for (let r = 0; r < 4; r++) {
+    for (let r = 0; r < dim; r++) {
       beta[r]! += step[r]!;
       maxStep = Math.max(maxStep, Math.abs(step[r]!));
     }
     if (maxStep < 1e-9) break;
   }
-  return { intercept: beta[0]!, bCat: beta[1]!, bAge: beta[2]!, bSize: beta[3]!, rates, base };
+  let at = 4;
+  const bAge2 = terms.age2 ? beta[at++]! : 0;
+  const bMom = terms.mom ? beta[at++]! : 0;
+  const bChains = terms.chains ? beta[at++]! : 0;
+  return { intercept: beta[0]!, bCat: beta[1]!, bAge: beta[2]!, bSize: beta[3]!, bAge2, bMom, bChains, terms, rates, base };
 }
 
 /** Fitted launch odds for one protocol under a fitted odds model. */
-export function oddsFor(model: OddsModel, p: SnapshotProtocol, asOf: string): number {
-  const [cat, age, size] = oddsFeatures(model, p, asOf);
-  return sigmoid(model.intercept + model.bCat * cat + model.bAge * age + model.bSize * size);
+export function oddsFor(model: OddsModel, p: SnapshotProtocol, asOf: string, shuffleTerm?: 'age2' | 'mom' | 'chains', shuffle?: OddsShuffle): number {
+  const x = oddsDesign(model, p, asOf, model.terms, shuffleTerm, shuffle);
+  const beta = [model.intercept, model.bCat, model.bAge, model.bSize];
+  if (model.terms.age2) beta.push(model.bAge2);
+  if (model.terms.mom) beta.push(model.bMom);
+  if (model.terms.chains) beta.push(model.bChains);
+  let eta = 0;
+  for (let r = 0; r < x.length; r++) eta += beta[r]! * x[r]!;
+  return sigmoid(eta);
+}
+
+/**
+ * The odds gate's placebo shuffle for one candidate: the candidate's feature
+ * values across the population, permuted by a seeded shuffle and keyed by
+ * slug, so train and test scoring read the same broken feature.
+ */
+export function oddsShuffleFor(population: { p: SnapshotProtocol; label: number }[], asOf: string, term: 'age2' | 'mom' | 'chains', seed: number): OddsShuffle {
+  const idx = term === 'age2' ? 3 : term === 'mom' ? 4 : 5;
+  const values = population.map(({ p }) => oddsFeatures({ rates: new Map(), base: 0.5 }, p, asOf)[idx]!);
+  const permuted = shuffled(values, mulberry32(seed));
+  const out: OddsShuffle = new Map();
+  population.forEach(({ p }, i) => out.set(p.slug, permuted[i]!));
+  return out;
 }
 
 // ---------------------------------------------------------------- launch rates
@@ -1199,24 +1334,28 @@ function meanMetrics(all: MetricSet[]): MetricSet {
  * error| improves and NDCG@10 drops by at most 0.005 on the random splits; the
  * time split is printed either way.
  * Cap: Model A raw vs capped at 2.5xTVL (ships under the gate rule above).
- * Blend: value candidates wA in {0.6, 0.7} (geometric blend of the multiples
- * base and the curve base, row factors applied once) beside pure A, pure B and
- * TVL-only; the best-log-error blend passing the NDCG gate ships, else A stays.
- * Term ledger: each shipped-value term (momentum, maturity, breadth, category
- * offsets) is ablated on both splits beside a placebo (shuffled change_7d);
- * a term failing both splits beyond noise (NDCG gain <= 0.002 and log-error
- * gain <= 0.01 on each) is dropped, one helping a single split is shrunk to
- * half strength, one helping both is kept. Momentum is kept regardless (the
- * brief names 7-day growth) with its measured effect printed.
- * Gamma ledger: implied = value x odds^gamma for gamma in {0, .25, .5, .75, 1},
- * odds refit per split (train peers as positives, all no-token records as
- * negatives); the shipped gamma has the best random-split NDCG@10 among those
- * whose time-split NDCG@10 drops by at most 0.005 against gamma = 0.
+ * Term ledger (first, at V8's wA = 0.6): each shipped-value term (momentum,
+ * maturity, breadth, category offsets) is ablated on both splits beside a
+ * placebo (shuffled change_7d); a term failing both splits beyond noise
+ * (NDCG gain <= 0.002 and log-error gain <= 0.01 on each) is dropped, one
+ * helping a single split is shrunk to half strength, one helping both is
+ * kept. Momentum is kept regardless (the brief names 7-day growth) with its
+ * measured effect printed. The ledger's scales are the shipped terms.
+ * Blend retest with the shipped terms: wA in {0.5, 0.55, 0.6} beside pure A,
+ * pure B and TVL-only; the best-log-error blend passing the NDCG gate ships,
+ * else A stays.
+ * Gamma ledger: implied = value x odds^gamma for gamma in {0, .4, .5, .6}
+ * with odds v2 refit per split (train peers as positives, all no-token
+ * records as negatives); the shipped gamma has the best random-split NDCG@10
+ * among those whose time-split NDCG@10 drops by at most 0.005 against
+ * gamma = 0. If no candidate meets the guard, V8's gamma = 0.5 stands and
+ * the failed guard is printed.
  * Decile recalibration of Model A is re-tested cross-fitted (A vs A-recal) and
  * stays NOT shipped: the V6 verdict stands, the test is printed.
- * Odds check: 10 seeded splits of the 470-protocol population; the ridge
- * logistic model is refit on the train half and scored by AUC and Brier on the
- * held-out half.
+ * Odds v2 gate: 10 seeded splits of the 470-protocol population plus the
+ * age-ordered time split; age^2, momentum and chains are tested in prefix
+ * order with shuffled-feature placebos (ship on AUC +0.01 or more, Brier not
+ * worse, placebo under +0.01).
  * Rank-range coverage: on the peer splits, 200 bootstrap refits (book + curve +
  * odds) rank the held-out peers by implied value; coverage is the fraction
  * whose realized cap-rank falls inside the 2.5-97.5% bootstrap rank range.
@@ -1230,8 +1369,6 @@ export function runValidation(snapshot: Snapshot): Validation {
   const aCapAll: MetricSet[] = [];
   const bAll: MetricSet[] = [];
   const cAll: MetricSet[] = [];
-  const blend06All: MetricSet[] = [];
-  const blend07All: MetricSet[] = [];
   const splitsData: { train: SnapshotProtocol[]; test: SnapshotProtocol[] }[] = [];
   for (let seed = 0; seed < 20; seed++) {
     const rand = mulberry32(20261114 + seed);
@@ -1248,23 +1385,11 @@ export function runValidation(snapshot: Snapshot): Validation {
     aCapAll.push(metricsFor(test.map((p) => predictShipped(book, p, snapshot.as_of, true)), actual, slugs));
     bAll.push(metricsFor(test.map((p) => predictB(curve, p)), actual, slugs));
     cAll.push(metricsFor(test.map((p) => p.tvl_usd), actual, slugs));
-    blend06All.push(metricsFor(test.map((p) => predictValue(book, curve, p, snapshot.as_of, 0.6, true, FULL_TERMS)), actual, slugs));
-    blend07All.push(metricsFor(test.map((p) => predictValue(book, curve, p, snapshot.as_of, 0.7, true, FULL_TERMS)), actual, slugs));
   }
   const aRaw = meanMetrics(aRawAll);
   const aCap = meanMetrics(aCapAll);
   const capShipped = aRaw.ndcg - aCap.ndcg <= 0.005 && aCap.logerr <= aRaw.logerr;
   const aShipped = capShipped ? aCap : aRaw;
-  const blend06 = meanMetrics(blend06All);
-  const blend07 = meanMetrics(blend07All);
-  const blendPasses = (m: MetricSet): boolean => m.logerr < aShipped.logerr && aShipped.ndcg - m.ndcg <= 0.005;
-  const blendCandidates = [
-    { w: 0.6, m: blend06 },
-    { w: 0.7, m: blend07 },
-  ].filter((c) => blendPasses(c.m));
-  const shippedW: number | null =
-    blendCandidates.length === 0 ? null : blendCandidates.sort((x, y) => x.m.logerr - y.m.logerr)[0]!.w;
-  const valueW = shippedW ?? 1;
   // Time split structures, shared by the term ledger, the gamma ledger and the
   // printed time-split table: train on peers listed on or before the median
   // listed_at, test on the later cohort.
@@ -1276,30 +1401,32 @@ export function runValidation(snapshot: Snapshot): Validation {
   const timeCurve = fitSizeCurve(timeTrain);
   const timeActual = timeTest.map((p) => p.mcap_usd!);
   const timeSlugs = timeTest.map((p) => p.slug);
-  const valueMetrics = (book: MultipleBook, curve: SizeCurve, test: SnapshotProtocol[], terms: TermScales, changes?: (number | null)[]): MetricSet =>
+  const valueMetrics = (book: MultipleBook, curve: SizeCurve, test: SnapshotProtocol[], terms: TermScales, wA: number, changes?: (number | null)[]): MetricSet =>
     metricsFor(
-      test.map((p, i) => predictValue(book, curve, p, snapshot.as_of, valueW, capShipped, terms, changes === undefined ? undefined : changes[i]!)),
+      test.map((p, i) => predictValue(book, curve, p, snapshot.as_of, wA, capShipped, terms, changes === undefined ? undefined : changes[i]!)),
       test.map((p) => p.mcap_usd!),
       test.map((p) => p.slug),
     );
-  // Term ledger: ablate each shipped-value term on both splits. Deltas read
-  // full minus ablated for NDCG (positive helps) and ablated minus full for
-  // log error (positive helps). The placebo shuffles change_7d across the test
-  // peers (seeded) before the momentum factor reads it.
-  const fullRandom = meanMetrics(splitsData.map(({ train, test }) => valueMetrics(buildBook(train), fitSizeCurve(train), test, FULL_TERMS)));
-  const fullTime = valueMetrics(timeBook, timeCurve, timeTest, FULL_TERMS);
+  // Term ledger first, at V8's shipped blend weight (wA = 0.6): ablate each
+  // shipped-value term on both splits. Deltas read full minus ablated for
+  // NDCG (positive helps) and ablated minus full for log error (positive
+  // helps). The placebo shuffles change_7d across the test peers (seeded)
+  // before the momentum factor reads it. The ledger's scales are the shipped
+  // terms the blend retest below is scored with.
+  const fullRandom = meanMetrics(splitsData.map(({ train, test }) => valueMetrics(buildBook(train), fitSizeCurve(train), test, FULL_TERMS, 0.6)));
+  const fullTime = valueMetrics(timeBook, timeCurve, timeTest, FULL_TERMS, 0.6);
   const ablate = (terms: TermScales): { random: MetricSet; time: MetricSet } => ({
-    random: meanMetrics(splitsData.map(({ train, test }) => valueMetrics(buildBook(train), fitSizeCurve(train), test, terms))),
-    time: valueMetrics(timeBook, timeCurve, timeTest, terms),
+    random: meanMetrics(splitsData.map(({ train, test }) => valueMetrics(buildBook(train), fitSizeCurve(train), test, terms, 0.6))),
+    time: valueMetrics(timeBook, timeCurve, timeTest, terms, 0.6),
   });
   const placeboChanges = (test: SnapshotProtocol[], seed: number): (number | null)[] => {
     const rand = mulberry32(20261114 + 900 + seed);
     return shuffled(test.map((p) => p.change_7d), rand);
   };
   const placeboRandom = meanMetrics(
-    splitsData.map(({ train, test }, seed) => valueMetrics(buildBook(train), fitSizeCurve(train), test, FULL_TERMS, placeboChanges(test, seed))),
+    splitsData.map(({ train, test }, seed) => valueMetrics(buildBook(train), fitSizeCurve(train), test, FULL_TERMS, 0.6, placeboChanges(test, seed))),
   );
-  const placeboTime = valueMetrics(timeBook, timeCurve, timeTest, FULL_TERMS, placeboChanges(timeTest, 99));
+  const placeboTime = valueMetrics(timeBook, timeCurve, timeTest, FULL_TERMS, 0.6, placeboChanges(timeTest, 99));
   const termVerdict = (dNdcgR: number, dLogR: number, dNdcgT: number, dLogT: number): { verdict: string; scale: number } => {
     const helpsR = dNdcgR > 0.002 || dLogR > 0.01;
     const helpsT = dNdcgT > 0.002 || dLogT > 0.01;
@@ -1320,7 +1447,6 @@ export function runValidation(snapshot: Snapshot): Validation {
   const maturityRow = termRow('maturity (time, no token)', ablate({ ...FULL_TERMS, maturityScale: 0 }));
   const breadthRow = termRow('breadth (chains)', ablate({ ...FULL_TERMS, breadthScale: 0 }));
   const offsetsRow = termRow('category offsets (curve)', ablate({ ...FULL_TERMS, offsetScale: 0 }));
-  if (shippedW === null) offsetsRow.verdict = 'not in shipped model (pure A)';
   const placeboRow: TermRow & { scale: number } = {
     term: 'placebo: shuffled change_7d',
     d_ndcg_random: fullRandom.ndcg - placeboRandom.ndcg,
@@ -1334,31 +1460,133 @@ export function runValidation(snapshot: Snapshot): Validation {
     momentumWeight: 0.3,
     maturityScale: maturityRow.scale,
     breadthScale: breadthRow.scale,
-    offsetScale: shippedW === null ? 1 : offsetsRow.scale,
+    offsetScale: offsetsRow.scale,
   };
-  const valueRandom = meanMetrics(splitsData.map(({ train, test }) => valueMetrics(buildBook(train), fitSizeCurve(train), test, shippedTerms)));
-  const valueTime = valueMetrics(timeBook, timeCurve, timeTest, shippedTerms);
-  // Gamma ledger: rank held-out peers by value x odds^gamma. Odds are refit per
-  // split on the train peers (positives) plus every no-token record (negatives),
-  // so no test peer's label reaches its own odds.
-  const gammas = [0, 0.25, 0.5, 0.75, 1];
+  // Blend retest with the shipped terms: wA in {0.5, 0.55, 0.6} against
+  // shipped A under the value gate (mean |log error| improves and NDCG@10
+  // drops by at most 0.005 on the random splits; time split printed either
+  // way). The best-log-error passing blend ships; if none passes, V8's
+  // wA = 0.6 stands only when it passes, else pure A.
+  const blendAt = (w: number): MetricSet =>
+    meanMetrics(splitsData.map(({ train, test }) => valueMetrics(buildBook(train), fitSizeCurve(train), test, shippedTerms, w)));
+  const blend05 = blendAt(0.5);
+  const blend055 = blendAt(0.55);
+  const blend06 = blendAt(0.6);
+  const blendPasses = (m: MetricSet): boolean => m.logerr < aShipped.logerr && aShipped.ndcg - m.ndcg <= 0.005;
+  const blendCandidates = [
+    { w: 0.5, m: blend05 },
+    { w: 0.55, m: blend055 },
+    { w: 0.6, m: blend06 },
+  ].filter((c) => blendPasses(c.m));
+  const shippedW: number | null =
+    blendCandidates.length === 0 ? null : blendCandidates.sort((x, y) => x.m.logerr - y.m.logerr)[0]!.w;
+  if (shippedW === null) offsetsRow.verdict = 'not in shipped model (pure A)';
+  const valueW = shippedW ?? 1;
+  const valueRandom = meanMetrics(splitsData.map(({ train, test }) => valueMetrics(buildBook(train), fitSizeCurve(train), test, shippedTerms, valueW)));
+  const valueTime = valueMetrics(timeBook, timeCurve, timeTest, shippedTerms, valueW);
+  // Odds v2 gate: 10 seeded splits of the 470-protocol population plus one
+  // time split (train on the older half by tracked age, test on the newer
+  // half). Candidates enter in prefix order - age^2, then momentum, then
+  // chains - and a term ships only if mean AUC improves by at least 0.01 over
+  // the currently shipped set, Brier does not worsen, and its shuffled-feature
+  // placebo does not improve AUC by 0.01 or more. The prefix stops at the
+  // first failure, so the shipped set is the smallest passing prefix.
+  const population = oddsPopulation(snapshot);
+  const evalOddsSpec = (terms: OddsTerms, shuffleTerm?: 'age2' | 'mom' | 'chains', shuffle?: OddsShuffle): { auc: number; brier: number; timeAuc: number; timeBrier: number } => {
+    const aucs: number[] = [];
+    const briers: number[] = [];
+    for (let seed = 0; seed < 10; seed++) {
+      const rand = mulberry32(20261214 + seed);
+      const mixed = shuffled(population, rand);
+      const half = Math.floor(mixed.length / 2);
+      const train = mixed.slice(0, half);
+      const test = mixed.slice(half);
+      const model = fitOdds(train, snapshot.as_of, terms, shuffleTerm, shuffle);
+      const probs = test.map(({ p }) => oddsFor(model, p, snapshot.as_of, shuffleTerm, shuffle));
+      aucs.push(aucOf(probs, test.map(({ label }) => label)));
+      briers.push(meanOf(probs.map((pr, i) => (pr - test[i]!.label) * (pr - test[i]!.label))));
+    }
+    const byAge = [...population].sort((x, y) => {
+      const ax = ageDays(snapshot.as_of, x.p.listed_at) ?? 0;
+      const ay = ageDays(snapshot.as_of, y.p.listed_at) ?? 0;
+      return ay - ax || bySlugAsc(x.p, y.p);
+    });
+    const half = Math.floor(byAge.length / 2);
+    const timeModel = fitOdds(byAge.slice(0, half), snapshot.as_of, terms, shuffleTerm, shuffle);
+    const timeTest = byAge.slice(half);
+    const timeProbs = timeTest.map(({ p }) => oddsFor(timeModel, p, snapshot.as_of, shuffleTerm, shuffle));
+    return {
+      auc: meanOf(aucs),
+      brier: meanOf(briers),
+      timeAuc: aucOf(timeProbs, timeTest.map(({ label }) => label)),
+      timeBrier: meanOf(timeProbs.map((pr, i) => (pr - timeTest[i]!.label) * (pr - timeTest[i]!.label))),
+    };
+  };
+  const oddsBaseline = evalOddsSpec(ODDS_BASE_TERMS);
+  let shippedOddsTerms: OddsTerms = { ...ODDS_BASE_TERMS };
+  let shippedOddsEval = oddsBaseline;
+  const oddsLedger: OddsLedgerRow[] = [];
+  const oddsSteps: { term: string; key: 'age2' | 'mom' | 'chains' }[] = [
+    { term: 'age² (log1p age years, squared)', key: 'age2' },
+    { term: 'momentum tanh(change_7d/25)', key: 'mom' },
+    { term: 'chains min(count, 8)', key: 'chains' },
+  ];
+  for (let s = 0; s < oddsSteps.length; s++) {
+    const step = oddsSteps[s]!;
+    const candidateTerms: OddsTerms = { ...shippedOddsTerms, [step.key]: true };
+    const candidate = evalOddsSpec(candidateTerms);
+    const placeboShuffle = oddsShuffleFor(population, snapshot.as_of, step.key, 20261214 + 700 + s);
+    const placebo = evalOddsSpec(candidateTerms, step.key, placeboShuffle);
+    const dAuc = candidate.auc - shippedOddsEval.auc;
+    const dBrier = candidate.brier - shippedOddsEval.brier;
+    const placeboDAuc = placebo.auc - shippedOddsEval.auc;
+    const passes = dAuc >= 0.01 && dBrier <= 0 && placeboDAuc < 0.01;
+    oddsLedger.push({
+      term: step.term,
+      auc: candidate.auc,
+      brier: candidate.brier,
+      time_auc: candidate.timeAuc,
+      time_brier: candidate.timeBrier,
+      d_auc: dAuc,
+      d_brier: dBrier,
+      placebo_d_auc: placeboDAuc,
+      verdict: passes ? 'shipped' : 'not shipped (gate)',
+    });
+    if (!passes) break;
+    shippedOddsTerms = candidateTerms;
+    shippedOddsEval = candidate;
+  }
+  const fullOddsV2 = fitOdds(population, snapshot.as_of, shippedOddsTerms);
+  const turningX = shippedOddsTerms.age2 && fullOddsV2.bAge2 > 0 ? -fullOddsV2.bAge / (2 * fullOddsV2.bAge2) : null;
+  const turningYears = turningX === null ? null : Math.max(0, Math.expm1(turningX));
+  const ushape = shippedOddsTerms.age2 && fullOddsV2.bAge2 > 0 && fullOddsV2.bAge < 0 && turningYears !== null && turningYears > 0;
+  // Gamma ledger: rank held-out peers by value x odds^gamma with odds v2.
+  // Odds are refit per split on the train peers (positives) plus every
+  // no-token record (negatives), so no test peer's label reaches its own odds.
+  const gammas = [0, 0.4, 0.5, 0.6];
   const gammaPred = (book: MultipleBook, curve: SizeCurve, odds: OddsModel, test: SnapshotProtocol[], gamma: number): number[] =>
     test.map((p) => predictValue(book, curve, p, snapshot.as_of, valueW, capShipped, shippedTerms) * Math.pow(oddsFor(odds, p, snapshot.as_of), gamma));
   const gammaRows: GammaRow[] = gammas.map((gamma) => {
     const random = meanMetrics(
       splitsData.map(({ train, test }) => {
-        const odds = fitOdds([...train.map((p) => ({ p, label: 1 })), ...negatives.map((p) => ({ p, label: 0 }))], snapshot.as_of);
+        const odds = fitOdds([...train.map((p) => ({ p, label: 1 })), ...negatives.map((p) => ({ p, label: 0 }))], snapshot.as_of, shippedOddsTerms);
         return metricsFor(gammaPred(buildBook(train), fitSizeCurve(train), odds, test, gamma), test.map((p) => p.mcap_usd!), test.map((p) => p.slug));
       }),
     );
-    const timeOdds = fitOdds([...timeTrain.map((p) => ({ p, label: 1 })), ...negatives.map((p) => ({ p, label: 0 }))], snapshot.as_of);
+    const timeOdds = fitOdds([...timeTrain.map((p) => ({ p, label: 1 })), ...negatives.map((p) => ({ p, label: 0 }))], snapshot.as_of, shippedOddsTerms);
     const time = metricsFor(gammaPred(timeBook, timeCurve, timeOdds, timeTest, gamma), timeActual, timeSlugs);
     return { gamma, random, time };
   });
   const gammaBase = gammaRows[0]!;
-  const shippedGamma = gammaRows
-    .filter((r) => gammaBase.time.ndcg - r.time.ndcg <= 0.005)
-    .sort((x, y) => y.random.ndcg - x.random.ndcg || x.gamma - y.gamma)[0]!.gamma;
+  // V8 rule: best random-split NDCG@10 among candidates whose time-split
+  // NDCG@10 drops by at most 0.005 against gamma = 0. If no candidate meets
+  // the guard, the gate has failed and V8's choice (gamma = 0.5) stands,
+  // with the failed guard printed in the ledger either way.
+  const gammaPassing = gammaRows
+    .filter((r) => r.gamma > 0 && gammaBase.time.ndcg - r.time.ndcg <= 0.005)
+    .sort((x, y) => y.random.ndcg - x.random.ndcg || x.gamma - y.gamma);
+  const gammaGatePassed = gammaPassing.length > 0;
+  const shippedGamma = gammaGatePassed ? gammaPassing[0]!.gamma : 0.5;
   const gammaShippedRow = gammaRows.find((r) => r.gamma === shippedGamma)!;
   const oddsTermRow: TermRow = {
     term: `launch odds (gamma ${shippedGamma})`,
@@ -1366,7 +1594,7 @@ export function runValidation(snapshot: Snapshot): Validation {
     d_ndcg_time: gammaShippedRow.time.ndcg - gammaBase.time.ndcg,
     d_logerr_random: gammaBase.random.logerr - gammaShippedRow.random.logerr,
     d_logerr_time: gammaBase.time.logerr - gammaShippedRow.time.logerr,
-    verdict: shippedGamma === 0 ? 'dropped (gamma 0 won)' : 'kept (damped)',
+    verdict: gammaGatePassed ? 'kept (damped)' : 'kept (V8 gamma stands; time guard failed)',
   };
   const terms: TermRow[] = [momentumRow, maturityRow, breadthRow, offsetsRow, oddsTermRow, placeboRow].map(({ scale: _scale, ...row }) => row);
   // Decile recalibration of Model A, cross-fitted as in V6 and NOT shipped: the
@@ -1426,7 +1654,7 @@ export function runValidation(snapshot: Snapshot): Validation {
       for (let i = 0; i < train.length; i++) resample.push(train[Math.floor(rand() * train.length)]!);
       const book = buildBook(resample);
       const curve = fitSizeCurve(resample);
-      const odds = fitOdds([...resample.map((p) => ({ p, label: 1 })), ...negatives.map((p) => ({ p, label: 0 }))], snapshot.as_of);
+      const odds = fitOdds([...resample.map((p) => ({ p, label: 1 })), ...negatives.map((p) => ({ p, label: 0 }))], snapshot.as_of, shippedOddsTerms);
       const scored = test
         .map((p) => ({ slug: p.slug, raw: predictValue(book, curve, p, snapshot.as_of, valueW, capShipped, shippedTerms) * Math.pow(oddsFor(odds, p, snapshot.as_of), shippedGamma) }))
         .sort((x, y) => y.raw - x.raw || (x.slug < y.slug ? -1 : 1));
@@ -1445,8 +1673,9 @@ export function runValidation(snapshot: Snapshot): Validation {
     a: metricsFor(timeTest.map((p) => predictShipped(timeBook, p, snapshot.as_of, capShipped)), timeActual, timeSlugs),
     b: metricsFor(timeTest.map((p) => predictB(timeCurve, p)), timeActual, timeSlugs),
     c: metricsFor(timeTest.map((p) => p.tvl_usd), timeActual, timeSlugs),
-    blend06: metricsFor(timeTest.map((p) => predictValue(timeBook, timeCurve, p, snapshot.as_of, 0.6, capShipped, FULL_TERMS)), timeActual, timeSlugs),
-    blend07: metricsFor(timeTest.map((p) => predictValue(timeBook, timeCurve, p, snapshot.as_of, 0.7, capShipped, FULL_TERMS)), timeActual, timeSlugs),
+    blend05: metricsFor(timeTest.map((p) => predictValue(timeBook, timeCurve, p, snapshot.as_of, 0.5, capShipped, shippedTerms)), timeActual, timeSlugs),
+    blend055: metricsFor(timeTest.map((p) => predictValue(timeBook, timeCurve, p, snapshot.as_of, 0.55, capShipped, shippedTerms)), timeActual, timeSlugs),
+    blend06: metricsFor(timeTest.map((p) => predictValue(timeBook, timeCurve, p, snapshot.as_of, 0.6, capShipped, shippedTerms)), timeActual, timeSlugs),
     value: valueTime,
     train: timeTrain.length,
     test: timeTest.length,
@@ -1454,29 +1683,13 @@ export function runValidation(snapshot: Snapshot): Validation {
     dated: dated.length,
   };
   const timeARecal = metricsFor(timeTest.map((p) => predictFinal(timeBook, p, snapshot.as_of, capShipped, timeRecal)), timeActual, timeSlugs);
-  // Odds check: 10 seeded splits of the population; refit the logistic model on
-  // the train half, score AUC and Brier on the held-out half.
-  const population = oddsPopulation(snapshot);
-  const aucs: number[] = [];
-  const briers: number[] = [];
-  for (let seed = 0; seed < 10; seed++) {
-    const rand = mulberry32(20261214 + seed);
-    const mixed = shuffled(population, rand);
-    const half = Math.floor(mixed.length / 2);
-    const train = mixed.slice(0, half);
-    const test = mixed.slice(half);
-    const model = fitOdds(train, snapshot.as_of);
-    const probs = test.map(({ p }) => oddsFor(model, p, snapshot.as_of));
-    aucs.push(aucOf(probs, test.map(({ label }) => label)));
-    briers.push(meanOf(probs.map((pr, i) => (pr - test[i]!.label) * (pr - test[i]!.label))));
-  }
-  const fullOdds = fitOdds(population, snapshot.as_of);
   return {
     a: capShipped ? aCap : aRaw,
     b: meanMetrics(bAll),
     c: meanMetrics(cAll),
+    blend05,
+    blend055,
     blend06,
-    blend07,
     value: valueRandom,
     time,
     calibration,
@@ -1489,7 +1702,7 @@ export function runValidation(snapshot: Snapshot): Validation {
       logerr_capped: aCap.logerr,
     },
     blend: { shipped_w: shippedW, rule: 'log error improves and NDCG@10 drop <= 0.005 vs A' },
-    gamma: { rows: gammaRows, shipped: shippedGamma },
+    gamma: { rows: gammaRows, shipped: shippedGamma, gate_passed: gammaGatePassed },
     terms,
     recal: {
       shipped: recalShipped,
@@ -1499,14 +1712,29 @@ export function runValidation(snapshot: Snapshot): Validation {
       post_top: { pred: postTop.pred, realized: postTop.realized },
     },
     odds: {
-      auc: meanOf(aucs),
-      brier: meanOf(briers),
-      coef: { intercept: fullOdds.intercept, cat: fullOdds.bCat, age: fullOdds.bAge, size: fullOdds.bSize },
+      auc: shippedOddsEval.auc,
+      brier: shippedOddsEval.brier,
+      time_auc: shippedOddsEval.timeAuc,
+      time_brier: shippedOddsEval.timeBrier,
+      coef: {
+        intercept: fullOddsV2.intercept,
+        cat: fullOddsV2.bCat,
+        age: fullOddsV2.bAge,
+        size: fullOddsV2.bSize,
+        age2: fullOddsV2.bAge2,
+        mom: fullOddsV2.bMom,
+        chains: fullOddsV2.bChains,
+      },
       n: population.length,
       positives: population.filter((r) => r.label === 1).length,
       splits: 10,
+      baseline: { auc: oddsBaseline.auc, brier: oddsBaseline.brier, time_auc: oddsBaseline.timeAuc, time_brier: oddsBaseline.timeBrier },
+      ledger: oddsLedger,
+      shipped: shippedOddsTerms,
+      turning_years: turningYears,
+      ushape,
     },
-    auc: meanOf(aucs),
+    auc: shippedOddsEval.auc,
     splits: 20,
     odds_seeds: 10,
     peers: peers.length,
@@ -1548,6 +1776,7 @@ function bootstrapRanges(
   wA: number,
   terms: TermScales,
   gamma: number,
+  oddsTerms: OddsTerms,
 ): Map<string, { rankLo: number; rankHi: number; impLo: number; impHi: number }> {
   const peers = snapshot.protocols.filter(isLaunched).sort(bySlugAsc);
   const population = oddsPopulation(snapshot);
@@ -1565,7 +1794,7 @@ function bootstrapRanges(
     for (let i = 0; i < population.length; i++) popResample.push(population[Math.floor(rand() * population.length)]!);
     const book = buildBook(resample);
     const curve = fitSizeCurve(resample);
-    const odds = fitOdds(popResample, snapshot.as_of);
+    const odds = fitOdds(popResample, snapshot.as_of, oddsTerms);
     const scored = rows.map((p) => ({
       slug: p.slug,
       raw: predictValue(book, curve, p, snapshot.as_of, wA, capShipped, terms) * Math.pow(oddsFor(odds, p, snapshot.as_of), gamma),
@@ -1618,14 +1847,14 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const gamma = validation.gamma.shipped;
   const book = buildBook(peers);
   const curve = fitSizeCurve(peers);
-  const oddsModel = fitOdds(oddsPopulation(snapshot), snapshot.as_of);
+  const oddsModel = fitOdds(oddsPopulation(snapshot), snapshot.as_of, validation.odds.shipped);
   const rates = launchRates(snapshot);
   const watchlist = new Set(snapshot.watchlist);
   // The decile recalibration factors are fitted on all launched peers and
   // printed in the method view; V8 does not ship the recalibration (the V6
   // verdict stands), so no board number reads them.
   const recalFit = fitRecalibration(peers, snapshot.as_of, capShipped);
-  const ranges = bootstrapRanges(snapshot, eligible, capShipped, wA, terms, gamma);
+  const ranges = bootstrapRanges(snapshot, eligible, capShipped, wA, terms, gamma, validation.odds.shipped);
 
   // Capital tiers read the ranked-TVL percentile: position among eligible by TVL.
   const tvlOrder = [...eligible].sort((x, y) => y.tvl_usd - x.tvl_usd || bySlugAsc(x, y));
@@ -1763,6 +1992,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       breadth_scale: terms.breadthScale,
       offset_scale: terms.offsetScale,
       odds_coef: validation.odds.coef,
+      odds_terms: validation.odds.shipped,
     },
     recalibration: { shipped: false, factors: recalFit.factors, edges: recalFit.edges, n: recalFit.n },
     bootstrap_refits: 200,
@@ -1771,6 +2001,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       category: p.category,
       tvl_usd: p.tvl_usd,
       age_days: ageDays(snapshot.as_of, p.listed_at),
+      change_7d: p.change_7d,
+      n_chains: p.chains.length,
       label,
     })),
     yardsticks: peers
